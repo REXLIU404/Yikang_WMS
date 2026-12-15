@@ -5,6 +5,8 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from app.core.database import get_db
+from app.api.deps import get_current_active_user
+from app.models.user import User
 from app.models.product import Product
 from app.models.sales import SalesOrder, Distributor
 from app.models.inventory import Inventory, Warehouse
@@ -27,7 +29,8 @@ router = APIRouter()
 def global_search(
     db: Session = Depends(get_db),
     q: str = Query(..., min_length=1, description="搜索关键词"),
-    limit: int = Query(20, le=50, description="返回结果数量限制")
+    limit: int = Query(20, le=50, description="返回结果数量限制"),
+    current_user: User = Depends(get_current_active_user),
 ) -> Any:
     """
     全局搜索功能

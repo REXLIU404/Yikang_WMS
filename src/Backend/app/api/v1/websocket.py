@@ -6,73 +6,45 @@ WebSocket API 路由
 1. WebSocket 连接端点（用于实时通知推送）
 """
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends, Query
-from sqlalchemy.orm import Session
-from app.core.database import get_db
-from app.core.websocket import manager
-from app.core.dependencies import get_current_user
-from app.models.user import User
-from jose import JWTError
+import asyncio
 import json
+from datetime import datetime, timezone
+from typing import Optional
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
+from app.core import database
+from app.core.security import user_id_from_access_token
+from app.core.websocket import manager
+from app.crud.user import user as user_crud
 
 router = APIRouter()
 
 
-async def get_current_user_ws(
-    websocket: WebSocket,
-    token: str = Query(...),
-    db: Session = Depends(get_db)
-) -> User:
+def _authenticate(token: str) -> Optional[int]:
+    """验令牌、查用户，返回可用账号的 id；令牌无效、账号不存在或已停用时返回 None。
+
+    普通函数，放进线程池执行（同步查库不能在事件循环上跑）。用一个短命的会话、查完就关：
+    WebSocket 一连就是几个小时，用 Depends(get_db) 的话那条数据库连接要一直占到断开，
+    十几个人开着页面就把连接池（默认 5 + 10 条）占满。
+    和 HTTP 接口一样认账号 id，不认用户名（改名后旧令牌不会跟着名字走）。
     """
-    从 WebSocket 连接中获取当前用户
-
-    Args:
-        websocket: WebSocket 连接对象
-        token: JWT 访问令牌（从查询参数获取）
-        db: 数据库会话
-
-    Returns:
-        User: 当前认证用户对象
-
-    Raises:
-        WebSocketDisconnect: 如果令牌无效或用户不存在
-    """
+    user_id = user_id_from_access_token(token)
+    if user_id is None:
+        return None
+    db = database.SessionLocal()
     try:
-        # 使用现有的 get_current_user 依赖来验证 token
-        from app.core.dependencies import oauth2_scheme
-        from jose import jwt
-        from app.core.config import settings
-        from app.crud.user import user as user_crud
-
-        # 解析 JWT token
-        payload = jwt.decode(
-            token,
-            settings.SECRET_KEY,
-            algorithms=[settings.ALGORITHM],
-        )
-        username = payload.get("sub")
-
-        if not isinstance(username, str):
-            await websocket.close(code=1008, reason="Invalid credentials")
-            raise WebSocketDisconnect()
-
-        user = user_crud.get_by_username(db, username=username)
-        if user is None:
-            await websocket.close(code=1008, reason="User not found")
-            raise WebSocketDisconnect()
-
-        return user
-
-    except JWTError:
-        await websocket.close(code=1008, reason="Invalid token")
-        raise WebSocketDisconnect()
+        user = user_crud.get(db, id=user_id)
+        if user is None or not user_crud.is_active(user):
+            return None
+        return user.id
+    finally:
+        db.close()
 
 
 @router.websocket("/ws/notifications")
 async def websocket_endpoint(
     websocket: WebSocket,
     token: str = Query(...),
-    db: Session = Depends(get_db)
 ):
     """
     WebSocket 通知推送端点
@@ -92,15 +64,12 @@ async def websocket_endpoint(
     Args:
         websocket: WebSocket 连接对象
         token: JWT 访问令牌
-        db: 数据库会话
     """
-    # 验证用户身份
-    try:
-        user = await get_current_user_ws(websocket, token, db)
-    except WebSocketDisconnect:
+    # 验证用户身份（在线程池里查库，查完连接就还回去）
+    user_id = await asyncio.to_thread(_authenticate, token)
+    if user_id is None:
+        await websocket.close(code=1008, reason="Invalid credentials")
         return
-
-    user_id = int(user.id)  # type: ignore[arg-type]
 
     # 建立连接
     await manager.connect(websocket, user_id)
@@ -120,11 +89,11 @@ async def websocket_endpoint(
             # 接收客户端消息（保持连接活跃）
             data = await websocket.receive_text()
 
-            # 处理心跳消息
+            # 处理心跳消息：timestamp 是服务器当前的 UTC 时间（ISO-8601）
             if data == "ping":
                 await websocket.send_text(json.dumps({
                     "type": "pong",
-                    "data": {"timestamp": str(websocket)}
+                    "data": {"timestamp": datetime.now(timezone.utc).isoformat()}
                 }))
 
     except WebSocketDisconnect:

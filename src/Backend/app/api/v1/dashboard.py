@@ -4,6 +4,7 @@ Dashboard API 路由
 该模块提供仪表板相关的 API 端点。
 """
 
+import logging
 from typing import List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
@@ -23,6 +24,9 @@ from app.schemas.dashboard import (
     OrderStatusDistribution,
 )
 
+logger = logging.getLogger(__name__)
+
+# 出错时只回通用提示：异常原文里有 SQL、参数，连不上数据库时还有数据库地址，只写日志
 router = APIRouter()
 
 
@@ -38,8 +42,9 @@ def get_dashboard_data(
     """
     try:
         return DashboardService.get_full_dashboard(db)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取仪表板数据失败: {str(e)}")
+    except Exception:
+        logger.exception("获取仪表板数据失败")
+        raise HTTPException(status_code=500, detail="获取仪表板数据失败，请稍后重试")
 
 
 @router.get("/stats", response_model=DashboardStats)
@@ -54,8 +59,9 @@ def get_dashboard_stats(
     """
     try:
         return DashboardService.get_dashboard_stats(db)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取统计数据失败: {str(e)}")
+    except Exception:
+        logger.exception("获取统计数据失败")
+        raise HTTPException(status_code=500, detail="获取统计数据失败，请稍后重试")
 
 
 @router.get("/stock-status", response_model=List[StockStatus])
@@ -70,8 +76,9 @@ def get_stock_status(
     """
     try:
         return DashboardService.get_stock_status(db)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取库存状态失败: {str(e)}")
+    except Exception:
+        logger.exception("获取库存状态失败")
+        raise HTTPException(status_code=500, detail="获取库存状态失败，请稍后重试")
 
 
 @router.get("/activities", response_model=List[ActivityLogResponse])
@@ -90,8 +97,9 @@ def get_recent_activities(
     """
     try:
         return DashboardService.get_recent_activities(db, limit)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取活动记录失败: {str(e)}")
+    except Exception:
+        logger.exception("获取活动记录失败")
+        raise HTTPException(status_code=500, detail="获取活动记录失败，请稍后重试")
 
 
 @router.get("/alerts", response_model=List[InventoryAlert])
@@ -110,8 +118,9 @@ def get_inventory_alerts(
     """
     try:
         return DashboardService.get_inventory_alerts(db, limit)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取库存警报失败: {str(e)}")
+    except Exception:
+        logger.exception("获取库存警报失败")
+        raise HTTPException(status_code=500, detail="获取库存警报失败，请稍后重试")
 
 
 @router.get("/top-products", response_model=List[TopProduct])
@@ -132,8 +141,9 @@ def get_top_products(
     """
     try:
         return DashboardService.get_top_products(db, limit, days)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取热门产品失败: {str(e)}")
+    except Exception:
+        logger.exception("获取热门产品失败")
+        raise HTTPException(status_code=500, detail="获取热门产品失败，请稍后重试")
 
 
 @router.get("/warehouse-utilization", response_model=List[WarehouseUtilization])
@@ -148,8 +158,9 @@ def get_warehouse_utilization(
     """
     try:
         return DashboardService.get_warehouse_utilization(db)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取仓库利用率失败: {str(e)}")
+    except Exception:
+        logger.exception("获取仓库利用率失败")
+        raise HTTPException(status_code=500, detail="获取仓库利用率失败，请稍后重试")
 
 
 @router.get("/order-status-distribution", response_model=List[OrderStatusDistribution])
@@ -164,8 +175,9 @@ def get_order_status_distribution(
     """
     try:
         return DashboardService.get_order_status_distribution(db)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取订单状态分布失败: {str(e)}")
+    except Exception:
+        logger.exception("获取订单状态分布失败")
+        raise HTTPException(status_code=500, detail="获取订单状态分布失败，请稍后重试")
 
 
 @router.get("/inventory-sales-trend", response_model=Dict[str, Any])
@@ -186,8 +198,9 @@ def get_inventory_sales_trend(
     """
     try:
         return DashboardService.get_inventory_sales_trend(db, period, days)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取趋势数据失败: {str(e)}")
+    except Exception:
+        logger.exception("获取趋势数据失败")
+        raise HTTPException(status_code=500, detail="获取趋势数据失败，请稍后重试")
 
 
 @router.get("/product-movement", response_model=Dict[str, Any])
@@ -208,8 +221,9 @@ def get_product_movement(
     """
     try:
         return DashboardService.get_product_movement(db, period, days)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取产品动向失败: {str(e)}")
+    except Exception:
+        logger.exception("获取产品动向失败")
+        raise HTTPException(status_code=500, detail="获取产品动向失败，请稍后重试")
 
 
 @router.get("/category-distribution", response_model=Dict[str, Any])
@@ -224,5 +238,6 @@ def get_category_distribution(
     """
     try:
         return DashboardService.get_category_distribution(db)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取分类分布失败: {str(e)}")
+    except Exception:
+        logger.exception("获取分类分布失败")
+        raise HTTPException(status_code=500, detail="获取分类分布失败，请稍后重试")

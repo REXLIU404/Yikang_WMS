@@ -21,7 +21,7 @@ from app.schemas.sales import (
 from app.models.sales import Distributor, SalesOrder, DeliveryPerson
 from app.models.product import Product
 from app.models.inventory import InventoryTransaction
-from app.api.deps import require_manager_or_above
+from app.api.deps import require_manager_or_above, get_current_active_user
 from app.models.user import User
 from app.utils.activity import log_activity
 from app.utils.notification import send_notification_to_managers, send_notification
@@ -43,6 +43,7 @@ def list_distributors(
     skip: int = 0,
     limit: int = 100,
     search: Optional[str] = None,
+    current_user: User = Depends(get_current_active_user),
 ) -> List[DistributorInDB]:
     """
     查询经销商列表
@@ -63,6 +64,7 @@ def list_distributors(
 def create_distributor(
     distributor_in: DistributorCreate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_above),
 ) -> DistributorInDB:
     distributor = sales_crud.distributor.create(db, obj_in=distributor_in)
     return DistributorInDB.model_validate(distributor)
@@ -73,6 +75,7 @@ def update_distributor(
     distributor_id: int,
     distributor_in: DistributorUpdate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_above),
 ) -> DistributorInDB:
     db_obj = sales_crud.distributor.get(db, distributor_id)
     if not db_obj:
@@ -93,6 +96,7 @@ def list_delivery_persons(
     skip: int = 0,
     limit: int = 100,
     search: Optional[str] = None,
+    current_user: User = Depends(get_current_active_user),
 ) -> List[DeliveryPersonInDB]:
     """
     查询交付人列表
@@ -137,6 +141,7 @@ def update_delivery_person(
 def get_delivery_person(
     person_id: int,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
 ) -> DeliveryPersonInDB:
     """获取单个交付人信息"""
     person = sales_crud.delivery_person.get(db, person_id)
@@ -154,6 +159,7 @@ def list_sales_orders(
     product_name: Optional[str] = None,
     start_date: Optional[str] = None,  # 格式: YYYY-MM-DD
     end_date: Optional[str] = None,    # 格式: YYYY-MM-DD
+    current_user: User = Depends(get_current_active_user),
 ) -> List[SalesOrderInDB]:
     """
     查询销售订单列表
@@ -203,6 +209,7 @@ def list_sales_orders(
 def list_orders_available_for_shipment(
     db: Session = Depends(get_db),
     warehouse_id: Optional[int] = None,
+    current_user: User = Depends(get_current_active_user),
 ) -> List[SalesOrderInDB]:
     """
     获取可分配运输单的订单

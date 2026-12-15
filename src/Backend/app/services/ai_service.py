@@ -1,6 +1,14 @@
+import logging
 from typing import Any, Dict, Optional, Sequence, TYPE_CHECKING
 import openai
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+# SDK 默认等 600 秒、失败再重试 2 次（最坏半小时）。这里最多 20 秒 × 2 次，
+# 要在 nginx 的 60 秒 proxy_read_timeout 之内给出结果，也不长时间占着线程池
+OPENAI_TIMEOUT_SECONDS = 20.0
+OPENAI_MAX_RETRIES = 1
 
 if TYPE_CHECKING:
     from openai import OpenAI
@@ -10,7 +18,11 @@ if TYPE_CHECKING:
 class AIService:
     def __init__(self):
         if settings.OPENAI_API_KEY:
-            self.client: Optional["OpenAI"] = openai.OpenAI(api_key=settings.OPENAI_API_KEY)
+            self.client: Optional["OpenAI"] = openai.OpenAI(
+                api_key=settings.OPENAI_API_KEY,
+                timeout=OPENAI_TIMEOUT_SECONDS,
+                max_retries=OPENAI_MAX_RETRIES,
+            )
         else:
             self.client = None
     
@@ -43,8 +55,10 @@ class AIService:
             )
             content = response.choices[0].message.content
             return content or ""
-        except Exception as e:
-            return f"生成洞察时出错: {str(e)}"
+        except Exception as exc:
+            # 异常信息里可能有内部地址、密钥片段：只写日志，给用户规则生成的建议
+            logger.error("OpenAI 生成产品洞察失败: %s", type(exc).__name__)
+            return "AI 洞察暂时不可用，以下是按规则生成的建议：\n" + self._fallback_product_insights(product_data)
     
     def chat_with_user(self, messages: Sequence["ChatCompletionMessageParam"]) -> str:
         """与用户聊天"""
@@ -59,8 +73,9 @@ class AIService:
             )
             content = response.choices[0].message.content
             return content or ""
-        except Exception as e:
-            return f"聊天时出错: {str(e)}"
+        except Exception as exc:
+            logger.error("OpenAI 聊天失败: %s", type(exc).__name__)
+            return "AI 服务暂时不可用，请稍后重试。"
 
     def _fallback_product_insights(self, product_data: Dict[str, Any]) -> str:
         name = product_data.get('name', '该产品')

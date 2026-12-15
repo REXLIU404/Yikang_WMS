@@ -10,6 +10,7 @@ import {
 import aiIcon from '@/assets/chatBot.svg';
 import { apiService } from '@/services/api';
 import { useToast } from '@/hooks/use-toast';
+import { useAuthStore } from '@/stores';
 
 // Types
 interface Message {
@@ -31,6 +32,11 @@ interface Conversation {
 // Storage keys
 const STORAGE_KEY = 'warehouse-ai-conversations';
 const ACTIVE_CONV_KEY = 'warehouse-ai-active-conversation';
+// 上面两个键存的是哪个用户的对话（退出登录、换了用户时 stores 的 resetAIConversations 连它一起删）
+const OWNER_KEY = 'warehouse-ai-conversations-owner';
+
+// 存着的对话是不是这个用户的：不是（上一个用户没退出登录、另一个标签页写回的、升级前存的没有 owner）就不用
+const isStoredFor = (userId: string) => userId !== '' && localStorage.getItem(OWNER_KEY) === userId;
 
 // Initial message
 const getWelcomeMessage = (): Message => ({
@@ -51,9 +57,9 @@ const createNewConversation = (): Conversation => ({
 });
 
 // Load conversations from localStorage
-const loadConversations = (): Conversation[] => {
+const loadConversations = (userId: string): Conversation[] => {
     try {
-        const stored = localStorage.getItem(STORAGE_KEY);
+        const stored = isStoredFor(userId) ? localStorage.getItem(STORAGE_KEY) : null;
         if (stored) {
             const parsed = JSON.parse(stored);
             return parsed.map((conv: any) => ({
@@ -73,18 +79,20 @@ const loadConversations = (): Conversation[] => {
 };
 
 // Save conversations to localStorage
-const saveConversations = (conversations: Conversation[]) => {
+const saveConversations = (conversations: Conversation[], userId: string) => {
     try {
+        // 先写列表再写 owner：列表写失败（存储满了）时，存着的还是原来那一对
         localStorage.setItem(STORAGE_KEY, JSON.stringify(conversations));
+        localStorage.setItem(OWNER_KEY, userId);
     } catch (e) {
         console.error('Failed to save conversations:', e);
     }
 };
 
-const AIAssistantPage: React.FC = () => {
-    const [conversations, setConversations] = useState<Conversation[]>(loadConversations);
+const AIAssistantView: React.FC<{ userId: string }> = ({ userId }) => {
+    const [conversations, setConversations] = useState<Conversation[]>(() => loadConversations(userId));
     const [activeConvId, setActiveConvId] = useState<string>(() => {
-        const stored = localStorage.getItem(ACTIVE_CONV_KEY);
+        const stored = isStoredFor(userId) ? localStorage.getItem(ACTIVE_CONV_KEY) : null;
         return stored || conversations[0]?.id || '';
     });
     const [input, setInput] = useState('');
@@ -100,8 +108,8 @@ const AIAssistantPage: React.FC = () => {
 
     // Save whenever conversations change
     useEffect(() => {
-        saveConversations(conversations);
-    }, [conversations]);
+        saveConversations(conversations, userId);
+    }, [conversations, userId]);
 
     // Save active conversation ID
     useEffect(() => {
@@ -452,6 +460,13 @@ const AIAssistantPage: React.FC = () => {
             </div>
         </div>
     );
+};
+
+// 页面开着时当前用户换了（恢复会话时发现 token 是另一个用户的）：整个重新挂载，按新用户重新读存着的对话，
+// 上一个用户的对话不留在屏幕上，也不会再被写回去
+const AIAssistantPage: React.FC = () => {
+    const userId = useAuthStore((state) => state.user?.id ?? '');
+    return <AIAssistantView key={userId} userId={userId} />;
 };
 
 export default AIAssistantPage;

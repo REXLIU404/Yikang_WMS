@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import datetime
 from app.core.database import get_db
+from app.api.deps import get_current_active_user, require_manager_or_above
+from app.models.user import User
 from app.crud.shipment import shipment_crud
 from app.schemas.shipment import (
     ShipmentCreate, ShipmentUpdate, ShipmentResponse, 
@@ -21,7 +23,8 @@ def get_shipments(
     skip: int = 0,
     limit: int = 100,
     status: Optional[str] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
 ):
     """获取运输单列表"""
     shipments = shipment_crud.get_multi(db, skip=skip, limit=limit, status=status)
@@ -42,7 +45,11 @@ def get_shipments(
 
 
 @router.get("/{shipment_id}", response_model=ShipmentWithOrders)
-def get_shipment(shipment_id: int, db: Session = Depends(get_db)):
+def get_shipment(
+    shipment_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     """获取运输单详情（包含订单）"""
     shipment = shipment_crud.get(db, shipment_id)
     if not shipment:
@@ -72,7 +79,8 @@ def get_shipment(shipment_id: int, db: Session = Depends(get_db)):
 @router.post("/", response_model=ShipmentResponse)
 async def create_shipment(
     request: ShipmentCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_above),
 ):
     """
     创建运输单
@@ -106,7 +114,8 @@ async def create_shipment(
 def update_shipment_status(
     shipment_id: int,
     status: ShipmentStatus,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_above),
 ):
     """更新运输单状态"""
     try:
@@ -118,7 +127,11 @@ def update_shipment_status(
 
 
 @router.get("/{shipment_id}/tracking", response_model=ShipmentTrackingResponse)
-def get_shipment_tracking(shipment_id: int, db: Session = Depends(get_db)):
+def get_shipment_tracking(
+    shipment_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     """获取运输追踪信息"""
     try:
         tracking = shipment_crud.get_tracking_info(db, shipment_id)
@@ -128,7 +141,11 @@ def get_shipment_tracking(shipment_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/{shipment_id}/orders")
-def get_shipment_orders(shipment_id: int, db: Session = Depends(get_db)):
+def get_shipment_orders(
+    shipment_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     """获取运输单包含的订单"""
     shipment = shipment_crud.get(db, shipment_id)
     if not shipment:
@@ -180,7 +197,8 @@ class RouteCalculateResponse(BaseModel):
 @router.post("/calculate-route", response_model=RouteCalculateResponse)
 async def calculate_route(
     request: RouteCalculateRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_above),
 ):
     """
     计算多点配送路线

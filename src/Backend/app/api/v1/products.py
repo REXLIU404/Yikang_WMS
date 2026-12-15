@@ -1,7 +1,9 @@
-from typing import Any, List
+from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, File, UploadFile
 from sqlalchemy.orm import Session
+import logging
 import os
+import re
 import uuid
 from pathlib import Path
 from app.core.database import get_db
@@ -27,12 +29,44 @@ from app.models.product import Product
 from app.models.inventory import InventoryTransaction
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+PRODUCT_IMAGE_DIR = Path(__file__).parent.parent.parent / "static" / "products"
+PRODUCT_IMAGE_URL_PREFIX = "/static/products/"
+
+
+def _matches_image_type(content: bytes, extension: str) -> bool:
+    """按文件头（magic bytes）确认内容真的是声明的图片格式。"""
+    if extension == "png":
+        return content.startswith(b"\x89PNG\r\n\x1a\n")
+    if extension == "jpg":
+        return content.startswith(b"\xff\xd8\xff")
+    if extension == "webp":
+        return len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+    return False
+
+
+def _owned_image_path(product_id: int, image_url: Optional[str]) -> Optional[Path]:
+    """image_url 指向本产品自己上传的文件时返回它的路径，否则返回 None。
+
+    文件名必须是上传时生成的 product_{id}_{8位hex}.{ext}：image_url 可能被手工改过，
+    不能顺着它去删 static 目录里别的文件。扩展名放宽到任意字母数字，
+    是为了旧版本按客户端文件名取扩展名（如 .jpeg）存下的图片也能被替换掉。
+    """
+    if not image_url or not image_url.startswith(PRODUCT_IMAGE_URL_PREFIX):
+        return None
+    filename = image_url[len(PRODUCT_IMAGE_URL_PREFIX):]
+    if not re.fullmatch(rf"product_{product_id}_[0-9a-f]{{8}}\.[A-Za-z0-9]{{1,10}}", filename):
+        return None
+    return PRODUCT_IMAGE_DIR / filename
+
 
 @router.get("/", response_model=List[ProductInDB])
 def read_products(
     db: Session = Depends(get_db),
     skip: int = 0,
-    limit: int = 100
+    limit: int = 100,
+    current_user: User = Depends(get_current_active_user),
 ) -> Any:
     """获取产品列表"""
     products = product_repo.get_multi(db, skip=skip, limit=limit)
@@ -174,6 +208,7 @@ def read_categories(
     db: Session = Depends(get_db),
     skip: int = 0,
     limit: int = 100,
+    current_user: User = Depends(get_current_active_user),
 ) -> Any:
     """获取产品分类列表"""
     return category_repo.get_multi(db, skip=skip, limit=limit)
@@ -182,7 +217,8 @@ def read_categories(
 def read_product(
     *,
     db: Session = Depends(get_db),
-    id: int
+    id: int,
+    current_user: User = Depends(get_current_active_user),
 ) -> Any:
     """获取特定产品"""
     product = product_repo.get(db, id=id)
@@ -275,7 +311,7 @@ def delete_product(
 
 
 @router.post("/{product_id}/image")
-async def upload_product_image(
+def upload_product_image(
     *,
     product_id: int,
     file: UploadFile = File(...),
@@ -299,68 +335,82 @@ async def upload_product_image(
             detail=f"产品 ID {product_id} 不存在"
         )
 
-    # 验证文件类型
-    if not file.content_type or file.content_type not in ["image/jpeg", "image/png", "image/webp"]:
+    # 验证文件类型；扩展名由校验过的类型决定，不信任客户端文件名
+    # （否则 evil.html 配上 image/png 头会被当作 HTML 从 /static 提供，造成存储型 XSS）
+    allowed_types = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+    if not file.content_type or file.content_type not in allowed_types:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="仅支持 JPG, PNG, WEBP 格式"
         )
 
     # 验证文件大小 (5MB)
-    content = await file.read()
+    content = file.file.read()  # 普通 def：同步读，FastAPI 放进线程池执行
     if len(content) > 5 * 1024 * 1024:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="图片大小不能超过 5MB"
         )
 
-    # 获取文件扩展名
-    file_extension = file.filename.split(".")[-1] if file.filename else "jpg"
+    file_extension = allowed_types[file.content_type]
+    # content_type 是客户端自己填的，还要看文件头是不是真的这种图片
+    if not _matches_image_type(content, file_extension):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="文件内容与图片格式不符"
+        )
 
     # 生成唯一文件名: product_{id}_{uuid}.{ext}
     unique_filename = f"product_{product_id}_{uuid.uuid4().hex[:8]}.{file_extension}"
 
     # 确保 static/products 目录存在
-    static_dir = Path(__file__).parent.parent.parent / "static" / "products"
-    static_dir.mkdir(parents=True, exist_ok=True)
+    PRODUCT_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 保存文件
-    file_path = static_dir / unique_filename
+    # 先保存新文件，数据库更新成功后再删旧文件：
+    # 顺序反过来的话，提交失败时旧图片已经没了，产品就只剩一个指向空文件的链接
+    file_path = PRODUCT_IMAGE_DIR / unique_filename
     with open(file_path, "wb") as f:
         f.write(content)
 
-    # 删除旧图片（如果存在且是本地文件）
-    if product.image_url and product.image_url.startswith("/static/products/"):
-        old_filename = product.image_url.split("/")[-1]
-        old_file_path = static_dir / old_filename
-        if old_file_path.exists():
-            try:
-                old_file_path.unlink()
-            except Exception as e:
-                print(f"删除旧图片失败: {e}")
-
-    # 更新数据库中的 image_url
+    old_file_path = _owned_image_path(product_id, product.image_url)
     image_url = f"/static/products/{unique_filename}"
     product.image_url = image_url  # type: ignore[assignment]
     db.add(product)
-    db.commit()
+    try:
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        file_path.unlink(missing_ok=True)
+        logger.exception("保存产品 %s 的图片失败", product_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="保存图片失败，请稍后重试"
+        ) from exc
     db.refresh(product)
 
-    # 记录活动日志
-    await log_activity(
+    # 旧图片删不掉只会留下一个孤儿文件，不影响这次上传
+    if old_file_path is not None:
+        try:
+            old_file_path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("删除旧图片失败: %s", old_file_path, exc_info=True)
+
+    # 记录活动日志（log_activity 是同步函数，参数约定与创建产品处一致）
+    log_activity(
         db=db,
-        user_id=current_user.id,
-        action="upload_product_image",
-        resource_type="product",
-        resource_id=product_id,
-        details=f"上传产品图片: {unique_filename}"
+        activity_type="product",
+        action="上传产品图片",
+        item_name=str(product.name),  # type: ignore[arg-type]
+        user_id=int(current_user.id),  # type: ignore[arg-type]
+        reference_id=int(product_id),
+        reference_type="product"
     )
 
     return {"image_url": image_url, "message": "图片上传成功"}
 
 
 @router.delete("/{product_id}/image")
-async def delete_product_image(
+def delete_product_image(
     *,
     product_id: int,
     db: Session = Depends(get_db),
@@ -387,35 +437,30 @@ async def delete_product_image(
             detail="该产品没有图片"
         )
 
-    # 只删除本地存储的图片，不删除外部URL
-    if product.image_url.startswith("/static/products/"):
-        filename = product.image_url.split("/")[-1]
-        static_dir = Path(__file__).parent.parent.parent / "static" / "products"
-        file_path = static_dir / filename
+    # 只删除这个产品自己上传的本地图片：外部 URL、别的产品的文件一律不动
+    file_path = _owned_image_path(product_id, product.image_url)
 
-        if file_path.exists():
-            try:
-                file_path.unlink()
-            except Exception as e:
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail=f"删除图片文件失败: {str(e)}"
-                )
-
-    # 清除数据库中的 image_url
+    # 先清数据库里的链接，提交成功后再删文件（提交失败时图片还在、链接也还在）
     product.image_url = None  # type: ignore[assignment]
     db.add(product)
     db.commit()
     db.refresh(product)
 
+    if file_path is not None:
+        try:
+            file_path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("删除图片文件失败: %s", file_path, exc_info=True)
+
     # 记录活动日志
-    await log_activity(
+    log_activity(
         db=db,
-        user_id=current_user.id,
-        action="delete_product_image",
-        resource_type="product",
-        resource_id=product_id,
-        details="删除产品图片"
+        activity_type="product",
+        action="删除产品图片",
+        item_name=str(product.name),  # type: ignore[arg-type]
+        user_id=int(current_user.id),  # type: ignore[arg-type]
+        reference_id=int(product_id),
+        reference_type="product"
     )
 
     return {"message": "图片已删除"}

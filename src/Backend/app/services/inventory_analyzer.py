@@ -4,12 +4,20 @@
 提供实时库存数据分析，用于注入到 AI 对话上下文
 """
 
+import logging
+
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from typing import Dict, Any, List
 from app.models.product import Product
 from app.models.inventory import Inventory, Warehouse
 from app.models.sales import SalesOrder
+
+
+logger = logging.getLogger(__name__)
+
+# get_context_summary 查询失败时返回的提示文字
+CONTEXT_SUMMARY_FAILED = "库存数据获取失败"
 
 
 class InventoryAnalyzer:
@@ -19,58 +27,83 @@ class InventoryAnalyzer:
         self.db = db
     
     def get_context_summary(self) -> str:
-        """获取库存概览，用于 AI 对话上下文"""
+        """库存概览（调试接口用）：查询失败时回滚会话、返回提示文字，不抛异常。"""
         try:
-            # 产品总数
-            product_count = self.db.query(func.count(Product.id)).scalar() or 0
-            
-            # 库存总量和总价值
-            inventory_stats = self.db.query(
-                func.sum(Inventory.quantity),
-                func.sum(Inventory.quantity * Product.cost)
-            ).join(Product, Inventory.product_id == Product.id).first()
-            
-            total_quantity = inventory_stats[0] or 0
-            total_value = inventory_stats[1] or 0
-            
-            # 仓库数量
-            warehouse_count = self.db.query(func.count(Warehouse.id)).filter(
-                Warehouse.is_active == True
-            ).scalar() or 0
-            
-            # 低库存预警（库存低于最低库存线的产品）
-            low_stock_subq = self.db.query(
-                func.sum(Inventory.quantity).label('total_qty'),
-                Product.min_stock_level,
-                Product.id
-            ).join(
-                Product, Inventory.product_id == Product.id
-            ).group_by(Product.id).subquery()
-            
-            low_stock_count = self.db.query(func.count()).filter(
-                low_stock_subq.c.total_qty < low_stock_subq.c.min_stock_level
-            ).scalar() or 0
-            
-            # 今日订单数
-            from datetime import datetime, timedelta
-            today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-            today_orders = self.db.query(func.count(SalesOrder.id)).filter(
-                SalesOrder.created_at >= today
-            ).scalar() or 0
-            
-            context = f"""当前库存概览:
+            return self._build_context_summary()
+        except Exception:
+            logger.exception("[InventoryAnalyzer] 库存概览查询失败")
+            # 查询失败（尤其是断线）后会话要先回滚，同一请求里后面的查询才能继续用
+            try:
+                self.db.rollback()
+            except Exception:
+                logger.exception("[InventoryAnalyzer] 回滚会话失败")
+            return CONTEXT_SUMMARY_FAILED
+
+    def _build_context_summary(self) -> str:
+        """库存概览，用于 AI 对话上下文。查询失败直接抛异常，由调用方回滚并注明"本次不可用"。"""
+        # 产品总数
+        product_count = self.db.query(func.count(Product.id)).scalar() or 0
+        
+        # 库存总量、总价值、总成本。"库存总价值"和仪表盘同一口径（数量 × 售价），
+        # 按成本价算的另起一行叫"库存总成本"：同名的数字报出两个值，用户不知道该信哪个
+        inventory_stats = self.db.query(
+            func.sum(Inventory.quantity),
+            func.sum(Inventory.quantity * Product.price),
+            func.sum(Inventory.quantity * Product.cost)
+        ).join(Product, Inventory.product_id == Product.id).first()
+        
+        total_quantity = inventory_stats[0] or 0
+        total_value = inventory_stats[1] or 0
+        total_cost = inventory_stats[2] or 0
+
+        # 没填成本价的产品不计入总成本（数量 × NULL 被 SUM 忽略）：要告诉模型这个数字不完整
+        missing_cost = self.db.query(func.count(func.distinct(Inventory.product_id))).join(
+            Product, Inventory.product_id == Product.id
+        ).filter(
+            Product.cost.is_(None),
+            Inventory.quantity > 0,
+        ).scalar() or 0
+        value_note = f"（另有 {missing_cost} 种有库存的产品没填成本价，未计入）" if missing_cost else ""
+
+        # 仓库数量
+        warehouse_count = self.db.query(func.count(Warehouse.id)).filter(
+            Warehouse.is_active == True
+        ).scalar() or 0
+        
+        # 低库存预警（库存低于最低库存线的产品）
+        low_stock_subq = self.db.query(
+            func.sum(Inventory.quantity).label('total_qty'),
+            Product.min_stock_level,
+            Product.id
+        ).join(
+            Product, Inventory.product_id == Product.id
+        ).group_by(Product.id).subquery()
+        
+        low_stock_count = self.db.query(func.count()).filter(
+            low_stock_subq.c.total_qty < low_stock_subq.c.min_stock_level
+        ).scalar() or 0
+        
+        # 今日订单数：和仪表盘、销售预测同一口径——按订单日期，不算已取消的。
+        # 按 created_at（录入时间）算的话，今天补录的历史订单也会被当成今天的
+        from datetime import datetime, timedelta
+        today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        today_orders = self.db.query(func.count(SalesOrder.id)).filter(
+            SalesOrder.order_date >= today,
+            SalesOrder.order_date < today + timedelta(days=1),
+            SalesOrder.status != "cancelled",
+        ).scalar() or 0
+
+        context = f"""当前库存概览:
 - 产品种类: {product_count} 种
 - 库存总量: {total_quantity:,.0f} 件
-- 库存总价值: ¥{total_value:,.2f}
+- 库存总价值（按售价，和仪表盘一致）: ¥{total_value:,.2f}
+- 库存总成本（按成本价）: ¥{total_cost:,.2f}{value_note}
 - 活跃仓库: {warehouse_count} 个
 - 低库存预警: {low_stock_count} 种产品
-- 今日订单: {today_orders} 笔"""
-            
-            return context
-        except Exception as e:
-            print(f"[InventoryAnalyzer] Error getting context: {e}")
-            return "库存数据获取失败"
-    
+- 今日订单（按订单日期，不含已取消）: {today_orders} 笔"""
+        
+        return context
+
     def get_low_stock_items(self, limit: int = 10) -> List[Dict[str, Any]]:
         """获取低库存产品列表"""
         # 先按产品聚合库存
@@ -152,8 +185,8 @@ class InventoryAnalyzer:
             Product.name,
             Product.sku,
             Product.description,
-            Product.cost_price,
-            Product.selling_price,
+            Product.cost,
+            Product.price,
             func.sum(Inventory.quantity).label('total_stock')
         ).outerjoin(
             Inventory, Product.id == Inventory.product_id
@@ -169,36 +202,43 @@ class InventoryAnalyzer:
                 "name": r.name,
                 "sku": r.sku,
                 "description": r.description,
-                "cost_price": float(r.cost_price) if r.cost_price else 0,
-                "selling_price": float(r.selling_price) if r.selling_price else 0,
+                "cost_price": float(r.cost) if r.cost else 0,
+                "selling_price": float(r.price) if r.price else 0,
                 "stock": r.total_stock or 0
             }
             for r in results
         ]
     
     def get_sales_trend(self, days: int = 7) -> Dict[str, Any]:
-        """获取销售趋势"""
+        """获取销售趋势：按订单日期统计，不算已取消的订单（和仪表盘、销售预测同一口径）。
+
+        "最近 N 天"按日历天算：今天全天加前 N-1 天，和仪表盘的日图一致。按"现在往前 N×24 小时"
+        算的话，会多出第 N+1 天的半天，今天晚些时候的订单反而算不进来。
+        """
         from datetime import datetime, timedelta
-        
-        end_date = datetime.now()
-        start_date = end_date - timedelta(days=days)
-        
+
+        today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        start_date = today - timedelta(days=days - 1)
+        end_date = today + timedelta(days=1)
+        order_day = func.date(SalesOrder.order_date)
+
         # 按天统计订单数和销售额
         daily_stats = self.db.query(
-            func.date(SalesOrder.created_at).label('date'),
+            order_day.label('date'),
             func.count(SalesOrder.id).label('order_count'),
-            func.sum(SalesOrder.total_amount).label('revenue')
+            func.sum(SalesOrder.total_value).label('revenue')
         ).filter(
-            SalesOrder.created_at >= start_date,
-            SalesOrder.created_at <= end_date
+            SalesOrder.order_date >= start_date,
+            SalesOrder.order_date < end_date,
+            SalesOrder.status != "cancelled",
         ).group_by(
-            func.date(SalesOrder.created_at)
+            order_day
         ).order_by(
-            func.date(SalesOrder.created_at)
+            order_day
         ).all()
         
         return {
-            "period": f"最近{days}天",
+            "period": f"最近{days}天（含今天）",
             "daily_data": [
                 {
                     "date": str(r.date),
@@ -222,7 +262,7 @@ class InventoryAnalyzer:
         
         # 1. 基础库存概览 - 任何库存相关问题都提供
         if any(kw in message_lower for kw in ['库存', '仓库', '存货', '概览', '总览', '情况']):
-            context_parts.append(self.get_context_summary())
+            context_parts.append(self._build_context_summary())
         
         # 2. 低库存/预警/缺货查询
         if any(kw in message_lower for kw in ['低库存', '缺货', '预警', '不足', '补货', '紧缺']):
@@ -280,6 +320,6 @@ class InventoryAnalyzer:
         
         # 如果没有匹配到特定意图，返回基础概览
         if not context_parts:
-            context_parts.append(self.get_context_summary())
+            context_parts.append(self._build_context_summary())
         
         return "\n\n".join(context_parts)

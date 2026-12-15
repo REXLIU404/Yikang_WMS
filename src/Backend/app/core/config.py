@@ -10,10 +10,13 @@
 5. 通过环境变量覆盖默认配置
 """
 
+import logging
 from typing import List, Optional
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 
 class Settings(BaseSettings):
@@ -23,6 +26,10 @@ class Settings(BaseSettings):
     DATABASE_URL: Optional[str] = Field(
         default=None,
         description="SQLAlchemy 连接字符串，需在 .env 中配置",
+    )
+    SQL_ECHO: bool = Field(
+        default=False,
+        description="是否打印每条 SQL（含参数），仅调试时开启",
     )
 
     # JWT配置（通过环境变量注入）
@@ -49,8 +56,22 @@ class Settings(BaseSettings):
 
     # AI服务配置
     OPENAI_API_KEY: Optional[str] = None
-    RAG_ENABLED: bool = False
-    
+    OPENAI_BASE_URL: Optional[str] = Field(
+        default=None,
+        description="OpenAI 格式接口的地址；留空用官方地址，国内可指向兼容服务",
+    )
+
+    # RAG 配置（默认全离线：TF-IDF 检索 + 抽取式回答；详见 services/rag_service.py）
+    RAG_EMBEDDING: str = Field(default="tfidf", description="tfidf | openai")
+    RAG_EMBEDDING_MODEL: str = Field(default="text-embedding-3-small")
+    RAG_GENERATE: str = Field(default="off", description="off | openai")
+    RAG_CHAT_MODEL: str = Field(default="gpt-4o-mini")
+    RAG_MIN_SCORE: Optional[float] = Field(
+        default=None,
+        description="检索相关度门槛(0~1)；留空则用嵌入器自带的默认值",
+    )
+
+
     # Dify AI 配置
     DIFY_API_BASE: str = Field(
         default="http://localhost/v1",
@@ -60,6 +81,39 @@ class Settings(BaseSettings):
         default=None,
         description="Dify 应用 API Key",
     )
+    DIFY_NL2SQL_API_KEY: Optional[str] = Field(
+        default=None,
+        description="可选的 Dify NL-to-SQL 专用应用 API Key；未配置时复用 DIFY_API_KEY",
+    )
+
+    @field_validator("OPENAI_API_KEY", "DIFY_API_KEY", "DIFY_NL2SQL_API_KEY", mode="before")
+    @classmethod
+    def _strip_api_key(cls, value):
+        """密钥去掉两头的空白；空串当作没配置。
+
+        .env、Docker/K8s 的密钥文件常带结尾换行或 \\r：原样放进 Authorization 头，httpx 拒绝发送，
+        报错信息里还带着整个密钥。
+        """
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+    @field_validator("RAG_MIN_SCORE", mode="before")
+    @classmethod
+    def _blank_min_score_is_unset(cls, value):
+        """RAG_MIN_SCORE= 留空（或只有空白）当作没配置，用嵌入器自带的门槛。
+
+        空串转 float 会失败：settings 在导入时创建，一报错后端就起不来。
+        以 # 开头的值也当作没配置：说明写在同一行（RAG_MIN_SCORE=   # 说明）时，python-dotenv 和 systemd 的
+        EnvironmentFile 读到的值就是 "# 说明"，而数字不会以 # 开头。
+        """
+        if isinstance(value, str):
+            if not value.strip():
+                return None
+            if value.strip().startswith("#"):
+                logger.warning("RAG_MIN_SCORE 的值以 # 开头（多半是写在同一行的说明），当作没配置；要用默认门槛请把这一行注释掉")
+                return None
+        return value
 
     @property
     def SQLALCHEMY_DATABASE_URL(self) -> str:

@@ -13,9 +13,9 @@ from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import create_access_token
+from app.core.security import create_user_token
 from app.crud import user as user_crud
-from app.schemas.user import Token, UserCreate, UserInDB
+from app.schemas.user import Token, UserCreate, UserInDB, UserRegister
 
 # 创建路由实例
 router = APIRouter()
@@ -56,16 +56,15 @@ def login(
         )
     
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = create_access_token(
-        data={"sub": user.username}, expires_delta=access_token_expires
-    )
+    # 令牌认账号 id，不认用户名：用户名能改，改名后旧令牌不能"跟着名字走"
+    access_token = create_user_token(user.id, expires_delta=access_token_expires)
     return {"access_token": access_token, "token_type": "bearer"}
 
 @router.post("/register", response_model=UserInDB)
 def register_user(
     *,
     db: Session = Depends(get_db),
-    user_in: UserCreate
+    user_in: UserRegister
 ):
     """
     用户注册接口
@@ -107,6 +106,8 @@ def register_user(
                 detail="手机号已被注册",
             )
 
-    # 创建用户
-    user = user_crud.create(db, obj_in=user_in)
+    # 安全：公开注册接口强制使用最低权限角色 staff，
+    # UserRegister 本身没有 role 字段，客户端在请求体里自带 role=admin 会被忽略。
+    # 管理员/经理账号应由已认证管理员通过专用接口或种子脚本创建。
+    user = user_crud.create(db, obj_in=UserCreate(**user_in.model_dump(), role="staff"))
     return user

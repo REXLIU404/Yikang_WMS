@@ -3,6 +3,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from app.core.database import get_db
+from app.api.deps import get_current_active_user, require_manager_or_above
+from app.models.user import User
 from app.crud.inventory import inventory as inventory_repo, warehouse as warehouse_repo
 from app.schemas.inventory import (
     WarehouseCreate, WarehouseUpdate, WarehouseInDB,
@@ -17,7 +19,8 @@ router = APIRouter()
 def read_warehouses(
     db: Session = Depends(get_db),
     skip: int = 0,
-    limit: int = 100
+    limit: int = 100,
+    current_user: User = Depends(get_current_active_user),
 ) -> Any:
     """获取仓库列表"""
     warehouses = warehouse_repo.get_multi(db, skip=skip, limit=limit)
@@ -27,7 +30,8 @@ def read_warehouses(
 def create_warehouse(
     *,
     db: Session = Depends(get_db),
-    warehouse_in: WarehouseCreate
+    warehouse_in: WarehouseCreate,
+    current_user: User = Depends(require_manager_or_above),
 ) -> Any:
     """创建仓库"""
     warehouse = warehouse_repo.create(db, obj_in=warehouse_in)
@@ -39,7 +43,8 @@ def read_inventory_items(
     db: Session = Depends(get_db),
     skip: int = 0,
     limit: int = 100,
-    search: Optional[str] = Query(None, description="搜索产品名称、SKU或零件号")
+    search: Optional[str] = Query(None, description="搜索产品名称、SKU或零件号"),
+    current_user: User = Depends(get_current_active_user),
 ) -> Any:
     """
     获取库存项目列表
@@ -67,7 +72,8 @@ def read_inventory_items(
 def read_inventory_item(
     *,
     db: Session = Depends(get_db),
-    id: int
+    id: int,
+    current_user: User = Depends(get_current_active_user),
 ) -> Any:
     """获取特定库存项目"""
     item = inventory_repo.get(db, id=id)
@@ -83,7 +89,8 @@ def update_inventory_item(
     *,
     db: Session = Depends(get_db),
     id: int,
-    item_in: InventoryUpdate
+    item_in: InventoryUpdate,
+    current_user: User = Depends(require_manager_or_above),
 ) -> Any:
     """
     更新库存项目

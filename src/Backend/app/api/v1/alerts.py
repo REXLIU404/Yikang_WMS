@@ -5,6 +5,8 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from sqlalchemy import and_
 from app.core.database import get_db
+from app.api.deps import get_current_active_user, require_manager_or_above
+from app.models.user import User
 from app.models.inventory import Inventory, Warehouse
 from app.models.product import Product
 from app.utils.activity import log_activity
@@ -28,7 +30,8 @@ router = APIRouter()
 
 @router.post("/check-low-stock")
 def check_low_stock_and_alert(
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_above),
 ) -> Any:
     """
     检查低库存并自动创建警报
@@ -124,7 +127,8 @@ def check_low_stock_and_alert(
 
 @router.get("/low-stock-items", response_model=List[LowStockAlert])
 def get_low_stock_items(
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
 ) -> Any:
     """
     获取所有低库存产品列表

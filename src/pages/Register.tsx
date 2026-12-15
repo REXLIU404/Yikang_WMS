@@ -3,6 +3,7 @@ import { useNavigate, Link } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { apiService } from '@/services/api';
+import { MAX_PASSWORD_BYTES, USERNAME_PATTERN, USERNAME_RULE, passwordProblem } from '@/lib/userRules';
 
 const Register = () => {
   const [username, setUsername] = useState('');
@@ -23,6 +24,14 @@ const Register = () => {
     // 验证密码匹配
     if (password !== confirmPassword) {
       setError('两次输入的密码不一致');
+      setLoading(false);
+      return;
+    }
+
+    // minLength/maxLength 按 UTF-16 码元算（一个表情算 2 个），后端按字符和字节算：以这里为准
+    const problem = passwordProblem(password);
+    if (problem) {
+      setError(problem);
       setLoading(false);
       return;
     }
@@ -69,10 +78,14 @@ const Register = () => {
         <div className="space-y-2">
           <Input
             type="text"
-            placeholder="用户名 *"
+            placeholder="用户名（3-50 位：字母、数字、汉字、_ . -）*"
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             required
+            minLength={3}
+            maxLength={50}
+            pattern={USERNAME_PATTERN}
+            title={USERNAME_RULE}
             disabled={loading || success}
           />
           <Input
@@ -81,6 +94,7 @@ const Register = () => {
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             required
+            maxLength={100}
             disabled={loading || success}
           />
           <Input
@@ -88,6 +102,7 @@ const Register = () => {
             placeholder="姓名（可选）"
             value={fullName}
             onChange={(e) => setFullName(e.target.value)}
+            maxLength={100}
             disabled={loading || success}
           />
           <Input
@@ -95,14 +110,17 @@ const Register = () => {
             placeholder="手机号（可选）"
             value={phone}
             onChange={(e) => setPhone(e.target.value)}
+            maxLength={20}
             disabled={loading || success}
           />
           <Input
             type="password"
-            placeholder="密码 *"
+            placeholder="密码（8-72 位）*"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             required
+            minLength={8}
+            maxLength={MAX_PASSWORD_BYTES}
             disabled={loading || success}
           />
           <Input

@@ -6,6 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from app.core.database import get_db
+from app.api.deps import get_current_active_user, require_manager_or_above
+from app.models.user import User
 from app.crud.wave import wave_crud
 from app.schemas.wave import (
     WaveCreate, WaveUpdate, WaveResponse, WaveWithOrders, WaveGenerateRequest
@@ -19,7 +21,8 @@ def get_waves(
     skip: int = 0,
     limit: int = 100,
     status: Optional[str] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
 ):
     """获取波次列表"""
     waves = wave_crud.get_multi(db, skip=skip, limit=limit, status=status)
@@ -27,7 +30,11 @@ def get_waves(
 
 
 @router.get("/{wave_id}", response_model=WaveWithOrders)
-def get_wave(wave_id: int, db: Session = Depends(get_db)):
+def get_wave(
+    wave_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     """获取波次详情（包含订单）"""
     wave = wave_crud.get(db, wave_id)
     if not wave:
@@ -55,7 +62,8 @@ def get_wave(wave_id: int, db: Session = Depends(get_db)):
 @router.post("/generate", response_model=List[WaveResponse])
 def generate_waves(
     request: WaveGenerateRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_above),
 ):
     """
     自动生成波次
@@ -103,7 +111,8 @@ def generate_waves(
 @router.post("/", response_model=WaveResponse)
 def create_wave(
     request: WaveCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_above),
 ):
     """手动创建波次"""
     wave = wave_crud.create(
@@ -123,7 +132,11 @@ def create_wave(
 
 
 @router.put("/{wave_id}/release", response_model=WaveResponse)
-def release_wave(wave_id: int, db: Session = Depends(get_db)):
+def release_wave(
+    wave_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_above),
+):
     """释放波次开始执行"""
     try:
         wave = wave_crud.release_wave(db, wave_id)
@@ -133,7 +146,11 @@ def release_wave(wave_id: int, db: Session = Depends(get_db)):
 
 
 @router.put("/{wave_id}/complete", response_model=WaveResponse)
-def complete_wave(wave_id: int, db: Session = Depends(get_db)):
+def complete_wave(
+    wave_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_above),
+):
     """完成波次"""
     try:
         wave = wave_crud.complete_wave(db, wave_id)
@@ -146,7 +163,8 @@ def complete_wave(wave_id: int, db: Session = Depends(get_db)):
 def add_orders_to_wave(
     wave_id: int,
     order_ids: List[int],
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_above),
 ):
     """向波次添加订单"""
     try:
@@ -157,7 +175,11 @@ def add_orders_to_wave(
 
 
 @router.get("/{wave_id}/orders")
-def get_wave_orders(wave_id: int, db: Session = Depends(get_db)):
+def get_wave_orders(
+    wave_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     """获取波次包含的订单"""
     wave = wave_crud.get(db, wave_id)
     if not wave:

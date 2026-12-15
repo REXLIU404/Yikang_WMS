@@ -18,10 +18,10 @@ class WarehouseConfig(Base):
     __tablename__ = "warehouse_config"
 
     id = Column(Integer, primary_key=True, index=True)
-    warehouse_name = Column(String, default="主仓库")  # 仓库名称
-    location = Column(String, default="未设置")  # 仓库位置
-    timezone = Column(String, default="Asia/Shanghai")  # 时区
-    temperature_unit = Column(String, default="celsius")  # 温度单位: celsius/fahrenheit
+    warehouse_name = Column(String(200), default="主仓库")  # 仓库名称
+    location = Column(String(255), default="未设置")  # 仓库位置
+    timezone = Column(String(50), default="Asia/Shanghai")  # 时区
+    temperature_unit = Column(String(20), default="celsius")  # 温度单位: celsius/fahrenheit
     low_stock_threshold = Column(Integer, default=10)  # 低库存阈值
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

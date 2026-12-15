@@ -18,7 +18,7 @@ engine = create_engine(
     settings.SQLALCHEMY_DATABASE_URL,
     pool_pre_ping=True,
     pool_recycle=300,
-    echo=True  # 打印SQL语句用于调试
+    echo=settings.SQL_ECHO  # 调试时在 .env 设 SQL_ECHO=true；默认关闭，避免日志里出现查询参数
 )
 
 # 创建会话工厂

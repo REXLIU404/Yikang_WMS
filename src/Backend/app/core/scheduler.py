@@ -5,7 +5,10 @@
 主要功能：
 1. 清理过期通知（每天执行）
 2. 低库存检查（每小时执行）
+3. 把卡在"生成中"的报告记成中断（启动时一次，之后每 10 分钟）
 """
+
+from datetime import datetime, timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -13,6 +16,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy.orm import Session
 from app.core.database import SessionLocal
 from app.crud.notification import notification as notification_crud
+from app.services.report_service import mark_stale_reports
 import logging
 
 logger = logging.getLogger(__name__)
@@ -60,6 +64,21 @@ def check_low_stock():
         db.close()
 
 
+def sweep_stale_reports():
+    """
+    把停在"生成中"超过 15 分钟的报告记成中断
+
+    进程被杀、OOM 时正在生成的报告没人会再去改。启动时先执行一次，之后每 10 分钟执行一次
+    """
+    try:
+        swept = mark_stale_reports()
+    except Exception:
+        logger.exception("清理卡住的报告时发生错误")
+        return
+    if swept:
+        logger.warning("有 %d 条报告停在生成中太久，已记成中断", swept)
+
+
 def start_scheduler():
     """
     启动调度器并添加任务
@@ -79,6 +98,18 @@ def start_scheduler():
         trigger=IntervalTrigger(hours=1),
         id="check_low_stock",
         name="检查低库存",
+        replace_existing=True
+    )
+
+    # 卡住的报告：启动时马上扫一次（上次进程被杀时留下的），之后每 10 分钟一次。
+    # 晚了多久都照样跑：默认晚 1 秒就算错过，启动时事件循环一忙，这一次就被跳过了
+    scheduler.add_job(
+        sweep_stale_reports,
+        trigger=IntervalTrigger(minutes=10),
+        next_run_time=datetime.now(timezone.utc),
+        misfire_grace_time=None,
+        id="sweep_stale_reports",
+        name="清理卡住的报告",
         replace_existing=True
     )
 

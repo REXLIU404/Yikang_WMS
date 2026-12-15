@@ -1,486 +1,391 @@
-#!/usr/bin/env python3
 """
-种子数据脚本 - 清除并重新填充测试数据
+本地开发环境种子数据脚本
 
-使用高德地图地理编码 API 获取精确坐标
-清除所有数据（保留 users 表）
-插入康明斯中国真实工厂数据
-
-使用方法:
-    cd src/Backend
-    python -m scripts.seed_data
+用法:
+  cd /path/to/project
+  source .venv/bin/activate
+  PYTHONPATH=src/Backend python scripts/seed_data.py
 """
 
-import os
 import sys
-import requests
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src', 'Backend'))
+
 from datetime import datetime, timedelta
-from decimal import Decimal
 import random
 
-# 添加项目路径
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
-from dotenv import load_dotenv
-
-# 加载环境变量
-load_dotenv()
-
-DATABASE_URL = os.getenv("DATABASE_URL")
-AMAP_KEY = os.getenv("AMAP_KEY", "bb3e8a4683c802988d09dfa93cfaf787")
-
-if not DATABASE_URL:
-    print("错误: 未找到 DATABASE_URL 环境变量")
-    sys.exit(1)
+from app.core.database import Base, engine, SessionLocal
+from app.core.security import get_password_hash
+from app.models.user import User
+from app.models.product import ProductCategory, Product
+from app.models.inventory import Warehouse, Inventory, InventoryTransaction
+from app.models.sales import Distributor, DeliveryPerson, SalesOrder
+from app.models.wave import Wave
+from app.models.shipment import Shipment
+from app.models.notification import Notification
+from app.models.activity_log import ActivityLog
+from app.models.warehouse_config import WarehouseConfig
+from app.models.report import Report, AIInsight
 
 
-def geocode_address(address: str) -> tuple:
-    """
-    使用高德地图地理编码 API 获取地址坐标
-    
-    Args:
-        address: 地址字符串
-        
-    Returns:
-        (lat, lng) 坐标元组，失败返回 (None, None)
-    """
+def seed():
+    # 建表
+    print("🔨 创建数据库表...")
+    Base.metadata.create_all(bind=engine)
+    print("✅ 数据库表已创建")
+
+    db = SessionLocal()
     try:
-        url = "https://restapi.amap.com/v3/geocode/geo"
-        params = {
-            "key": AMAP_KEY,
-            "address": address,
-            "output": "JSON"
-        }
-        response = requests.get(url, params=params, timeout=10)
-        data = response.json()
-        
-        if data.get("status") == "1" and data.get("geocodes"):
-            location = data["geocodes"][0].get("location", "")
-            if location:
-                lng, lat = location.split(",")
-                print(f"  ✓ {address[:30]}... -> ({lat}, {lng})")
-                return (Decimal(lat), Decimal(lng))
-        
-        print(f"  ✗ 无法获取坐标: {address[:30]}...")
-        return (None, None)
-    except Exception as e:
-        print(f"  ✗ 地理编码错误: {e}")
-        return (None, None)
+        # 检查是否已有数据
+        if db.query(User).first():
+            print("⚠️  数据库已有数据，跳过。如需重新初始化请先清空数据库。")
+            return
 
+        # ============ 1. 用户 ============
+        print("👤 创建用户...")
+        users = [
+            User(username="admin", email="admin@yikang.com", full_name="系统管理员",
+                 hashed_password=get_password_hash("admin123"), role="admin", is_superuser=True),
+            User(username="manager", email="manager@yikang.com", full_name="张伟",
+                 hashed_password=get_password_hash("manager123"), role="manager"),
+            User(username="staff1", email="staff1@yikang.com", full_name="王芳",
+                 hashed_password=get_password_hash("staff123"), role="staff"),
+            User(username="staff2", email="staff2@yikang.com", full_name="李明",
+                 hashed_password=get_password_hash("staff123"), role="staff"),
+            User(username="tester", email="tester@yikang.com", full_name="测试员",
+                 hashed_password=get_password_hash("test123"), role="tester"),
+        ]
+        db.add_all(users)
+        db.flush()
 
-# 康明斯中国工厂数据
-CUMMINS_WAREHOUSES = [
-    {
-        "name": "东风康明斯（襄阳）",
-        "code": "WH-DFCM-XY",
-        "location": "湖北省襄阳市高新技术产业开发区",
-        "manager_name": "张经理",
-        "phone": "86-710-3399100",
-        "capacity": 50000.0,
-    },
-    {
-        "name": "重庆康明斯",
-        "code": "WH-CQC",
-        "location": "重庆市两江新区礼环南路100号",
-        "manager_name": "李经理",
-        "phone": "86-23-65335888",
-        "capacity": 45000.0,
-    },
-    {
-        "name": "西安康明斯",
-        "code": "WH-XAC",
-        "location": "陕西西安市经济技术开发区泾渭工业园西金路18号",
-        "manager_name": "王经理",
-        "phone": "86-29-68932222",
-        "capacity": 40000.0,
-    },
-    {
-        "name": "北京福田康明斯",
-        "code": "WH-BFCM",
-        "location": "北京昌平区沙河镇沙阳路",
-        "manager_name": "赵经理",
-        "phone": "86-10-80736888",
-        "capacity": 55000.0,
-    },
-    {
-        "name": "广西康明斯（柳州）",
-        "code": "WH-GXCM-LZ",
-        "location": "广西柳州市柳江县新兴工业园恒业路8号",
-        "manager_name": "刘经理",
-        "phone": "86-772-7503333",
-        "capacity": 35000.0,
-    },
-    {
-        "name": "安徽康明斯（合肥）",
-        "code": "WH-AHCM-HF",
-        "location": "安徽省合肥市经济技术开发区云谷路1218号",
-        "manager_name": "陈经理",
-        "phone": "86-551-62318888",
-        "capacity": 30000.0,
-    },
-    {
-        "name": "无锡发电机技术",
-        "code": "WH-WXGT-XR",
-        "location": "江苏省无锡市新区新荣路2号",
-        "manager_name": "周经理",
-        "phone": "86-510-81108088",
-        "capacity": 25000.0,
-    },
-    {
-        "name": "武汉发电机组工厂",
-        "code": "WH-WHCPG",
-        "location": "武汉经济技术开发区全力南路118号",
-        "manager_name": "吴经理",
-        "phone": "86-27-84214800",
-        "capacity": 35000.0,
-    },
-    {
-        "name": "无锡涡轮增压",
-        "code": "WH-WXTB",
-        "location": "江苏省无锡市新区新锡路28号",
-        "manager_name": "郑经理",
-        "phone": "86-510-85200800",
-        "capacity": 20000.0,
-    },
-    {
-        "name": "武汉燃油系统",
-        "code": "WH-WHFS",
-        "location": "湖北省武汉经济技术开发区科技园东路1号",
-        "manager_name": "孙经理",
-        "phone": "86-27-68847188",
-        "capacity": 28000.0,
-    },
-]
+        # ============ 2. 产品分类 ============
+        print("📂 创建产品分类...")
+        categories = [
+            ProductCategory(name="发动机", code="ENGINE", description="康明斯发动机整机"),
+            ProductCategory(name="滤芯", code="FILTER", description="各类滤芯产品(机油滤、燃油滤、空气滤)"),
+            ProductCategory(name="机油", code="OIL", description="发动机润滑油"),
+            ProductCategory(name="涡轮增压器", code="TURBO", description="涡轮增压器及配件"),
+            ProductCategory(name="喷油器", code="INJECTOR", description="燃油喷射系统部件"),
+            ProductCategory(name="水泵", code="PUMP", description="冷却系统水泵"),
+            ProductCategory(name="皮带", code="BELT", description="发动机皮带及张紧器"),
+            ProductCategory(name="垫片", code="GASKET", description="密封垫片"),
+        ]
+        db.add_all(categories)
+        db.flush()
 
-# 产品分类
-CATEGORIES = [
-    {"name": "发动机", "code": "ENGINE", "description": "柴油发动机、天然气发动机"},
-    {"name": "零配件", "code": "PARTS", "description": "发动机零配件"},
-    {"name": "机油", "code": "OIL", "description": "润滑油、机油"},
-    {"name": "滤芯", "code": "FILTER", "description": "空气滤芯、机油滤芯、燃油滤芯"},
-    {"name": "传感器", "code": "SENSOR", "description": "温度传感器、压力传感器"},
-    {"name": "涡轮增压器", "code": "TURBO", "description": "涡轮增压器及配件"},
-]
+        # ============ 3. 产品 ============
+        print("📦 创建产品...")
+        products_data = [
+            # 发动机
+            ("6BT5.9 发动机总成", "ENG-6BT59-001", "3903800", "6BT5.9", categories[0].id, 68000.00, 52000.00, "set"),
+            ("ISF2.8 发动机总成", "ENG-ISF28-001", "5258744", "ISF2.8", categories[0].id, 42000.00, 32000.00, "set"),
+            ("ISF3.8 发动机总成", "ENG-ISF38-001", "5307154", "ISF3.8", categories[0].id, 55000.00, 42000.00, "set"),
+            ("4BT3.9 发动机总成", "ENG-4BT39-001", "3904400", "4BT3.9", categories[0].id, 38000.00, 29000.00, "set"),
+            # 滤芯
+            ("LF9009 机油滤清器", "FLT-LF9009", "3401544", "6BT5.9", categories[1].id, 85.00, 45.00, "pcs"),
+            ("LF16352 机油滤清器", "FLT-LF16352", "5262313", "ISF2.8", categories[1].id, 65.00, 35.00, "pcs"),
+            ("FF5052 燃油滤清器", "FLT-FF5052", "3315844", "6BT5.9", categories[1].id, 55.00, 28.00, "pcs"),
+            ("FF5706 燃油滤清器", "FLT-FF5706", "5264870", "ISF2.8", categories[1].id, 48.00, 25.00, "pcs"),
+            ("AF25708 空气滤清器", "FLT-AF25708", "AF25708", "多型号通用", categories[1].id, 120.00, 65.00, "pcs"),
+            ("WF2076 水滤器", "FLT-WF2076", "3100308", "6BT5.9", categories[1].id, 38.00, 18.00, "pcs"),
+            # 机油
+            ("蓝至尊 CI-4 15W-40 18L", "OIL-CI4-15W40-18", "Oil-CI4-18", "通用", categories[2].id, 480.00, 320.00, "barrel"),
+            ("金至尊 CK-4 5W-30 18L", "OIL-CK4-5W30-18", "Oil-CK4-18", "通用", categories[2].id, 680.00, 480.00, "barrel"),
+            ("蓝至尊 CI-4 15W-40 4L", "OIL-CI4-15W40-4", "Oil-CI4-4", "通用", categories[2].id, 138.00, 88.00, "barrel"),
+            # 涡轮增压器
+            ("HX35 涡轮增压器", "TRB-HX35-001", "3802892", "6BT5.9", categories[3].id, 3200.00, 2200.00, "pcs"),
+            ("HX30W 涡轮增压器", "TRB-HX30W-001", "3592015", "4BT3.9", categories[3].id, 2800.00, 1900.00, "pcs"),
+            ("HX25W 涡轮增压器", "TRB-HX25W-001", "5326275", "ISF2.8", categories[3].id, 2500.00, 1700.00, "pcs"),
+            # 喷油器
+            ("DCEC 喷油器 6BT", "INJ-6BT-001", "3802682", "6BT5.9", categories[4].id, 450.00, 280.00, "pcs"),
+            ("DCEC 喷油器 ISF2.8", "INJ-ISF28-001", "5258744-INJ", "ISF2.8", categories[4].id, 520.00, 340.00, "pcs"),
+            # 水泵
+            ("水泵总成 6BT", "PMP-6BT-001", "3802358", "6BT5.9", categories[5].id, 680.00, 420.00, "pcs"),
+            ("水泵总成 ISF3.8", "PMP-ISF38-001", "5288908", "ISF3.8", categories[5].id, 580.00, 360.00, "pcs"),
+            # 皮带
+            ("多楔带 6PK2080", "BLT-6PK2080", "3911581", "6BT5.9", categories[6].id, 120.00, 65.00, "pcs"),
+            ("多楔带 8PK1590", "BLT-8PK1590", "5259580", "ISF3.8", categories[6].id, 95.00, 50.00, "pcs"),
+            # 垫片
+            ("汽缸盖垫 6BT", "GSK-HEAD-6BT", "3283335", "6BT5.9", categories[7].id, 380.00, 220.00, "pcs"),
+            ("油底壳垫片 6BT", "GSK-PAN-6BT", "3914352", "6BT5.9", categories[7].id, 95.00, 48.00, "pcs"),
+            ("汽缸盖垫 ISF2.8", "GSK-HEAD-ISF28", "5257187", "ISF2.8", categories[7].id, 320.00, 180.00, "pcs"),
+        ]
 
-# 产品
-PRODUCTS = [
-    {"name": "6BT5.9 发动机总成", "sku": "ENG-6BT59-001", "part_number": "3903797", "engine_model": "6BT5.9", "category_code": "ENGINE", "price": 85000.0, "cost": 65000.0},
-    {"name": "ISF2.8 发动机总成", "sku": "ENG-ISF28-001", "part_number": "5258744", "engine_model": "ISF2.8", "category_code": "ENGINE", "price": 45000.0, "cost": 35000.0},
-    {"name": "ISL9.5 发动机总成", "sku": "ENG-ISL95-001", "part_number": "4324632", "engine_model": "ISL9.5", "category_code": "ENGINE", "price": 120000.0, "cost": 95000.0},
-    {"name": "燃油滤清器", "sku": "FIL-FUEL-001", "part_number": "3931063", "engine_model": "6BT/ISB", "category_code": "FILTER", "price": 120.0, "cost": 80.0},
-    {"name": "机油滤清器", "sku": "FIL-OIL-001", "part_number": "3937743", "engine_model": "6BT/ISB", "category_code": "FILTER", "price": 85.0, "cost": 55.0},
-    {"name": "空气滤芯", "sku": "FIL-AIR-001", "part_number": "3918986", "engine_model": "6BT", "category_code": "FILTER", "price": 180.0, "cost": 120.0},
-    {"name": "康明斯专用机油 15W-40", "sku": "OIL-15W40-001", "part_number": "4318997", "engine_model": "ALL", "category_code": "OIL", "price": 320.0, "cost": 220.0},
-    {"name": "水温传感器", "sku": "SEN-TEMP-001", "part_number": "3979176", "engine_model": "ISB/ISC", "category_code": "SENSOR", "price": 280.0, "cost": 180.0},
-    {"name": "机油压力传感器", "sku": "SEN-PRES-001", "part_number": "4921493", "engine_model": "ISB/ISC", "category_code": "SENSOR", "price": 350.0, "cost": 220.0},
-    {"name": "HE200WG 涡轮增压器", "sku": "TRB-HE200-001", "part_number": "5328159", "engine_model": "ISF2.8", "category_code": "TURBO", "price": 3500.0, "cost": 2500.0},
-    {"name": "HX35W 涡轮增压器", "sku": "TRB-HX35-001", "part_number": "4038597", "engine_model": "6BT5.9", "category_code": "TURBO", "price": 4200.0, "cost": 3000.0},
-    {"name": "喷油器总成", "sku": "INJ-001", "part_number": "4026222", "engine_model": "ISC/ISL", "category_code": "PARTS", "price": 1800.0, "cost": 1200.0},
-]
+        products = []
+        for name, sku, pn, eng, cat_id, price, cost, unit in products_data:
+            p = Product(
+                name=name, sku=sku, part_number=pn, engine_model=eng,
+                category_id=cat_id, price=price, cost=cost, unit=unit,
+                min_stock_level=random.randint(5, 20),
+                description=f"{name} - 适用于康明斯 {eng} 发动机",
+            )
+            products.append(p)
+        db.add_all(products)
+        db.flush()
 
-# 经销商
-DISTRIBUTORS = [
-    {"name": "成都康明斯服务中心", "code": "DIST-CD", "contact_person": "张三", "phone": "028-85551234", "region": "四川", "address": "成都市武侯区科华北路99号"},
-    {"name": "重庆发动机经销商", "code": "DIST-CQ", "contact_person": "李四", "phone": "023-63335678", "region": "重庆", "address": "重庆市渝北区金开大道88号"},
-    {"name": "昆明康明斯代理", "code": "DIST-KM", "contact_person": "王五", "phone": "0871-65889988", "region": "云南", "address": "昆明市官渡区关兴路168号"},
-    {"name": "贵阳机械设备公司", "code": "DIST-GY", "contact_person": "赵六", "phone": "0851-85886688", "region": "贵州", "address": "贵阳市南明区花果园大街128号"},
-    {"name": "西安陕汽配件商", "code": "DIST-XA", "contact_person": "钱七", "phone": "029-88776655", "region": "陕西", "address": "西安市未央区经济技术开发区"},
-]
+        # ============ 4. 仓库 ============
+        print("🏭 创建仓库...")
+        warehouses = [
+            Warehouse(name="益康总仓", code="WH001",
+                      location="吉隆坡 Cheras", capacity=5000.0, current_usage=2800.0,
+                      manager_name="张伟", phone="012-3456789",
+                      lat=3.0738, lng=101.7328),
+            Warehouse(name="北部分仓", code="WH002",
+                      location="槟城 Georgetown", capacity=2000.0, current_usage=1200.0,
+                      manager_name="陈志明", phone="012-9876543",
+                      lat=5.4141, lng=100.3288),
+            Warehouse(name="南部分仓", code="WH003",
+                      location="新山 Johor Bahru", capacity=3000.0, current_usage=1500.0,
+                      manager_name="黄小华", phone="012-5551234",
+                      lat=1.4927, lng=103.7414),
+        ]
+        db.add_all(warehouses)
+        db.flush()
 
-# 司机/交付人
-DELIVERY_PERSONS = [
-    {"name": "李四", "phone": "13800138001", "vehicle_number": "沪A-88888", "destination": "苏州、无锡"},
-    {"name": "张三", "phone": "13800138002", "vehicle_number": "川A-66666", "destination": "成都、重庆"},
-    {"name": "王五", "phone": "13800138003", "vehicle_number": "鄂A-55555", "destination": "武汉、襄阳"},
-    {"name": "赵六", "phone": "13800138004", "vehicle_number": "陕A-77777", "destination": "西安、咸阳"},
-    {"name": "孙七", "phone": "13800138005", "vehicle_number": "京A-99999", "destination": "北京"},
-]
-
-
-def clear_data(session):
-    """清除所有数据（保留 users 表）"""
-    print("\n🗑️  清除现有数据...")
-    
-    # 按外键依赖顺序删除
-    tables = [
-        "notifications",
-        "activity_logs",
-        "inventory_transactions",
-        "inventories",
-        "sales_orders",
-        "shipments",
-        "waves",
-        "products",
-        "product_categories",
-        "warehouses",
-        "distributors",
-        "delivery_persons",
-    ]
-    
-    for table in tables:
-        try:
-            session.execute(text(f"DELETE FROM {table}"))
-            print(f"  ✓ 清除 {table}")
-        except Exception as e:
-            print(f"  ✗ 清除 {table} 失败: {e}")
-    
-    session.commit()
-
-
-def seed_warehouses(session):
-    """插入仓库数据（使用高德地理编码）"""
-    print("\n🏭 插入仓库数据（获取坐标中...）")
-    
-    for wh in CUMMINS_WAREHOUSES:
-        lat, lng = geocode_address(wh["location"])
-        
-        session.execute(text("""
-            INSERT INTO warehouses (name, code, location, manager_name, phone, capacity, current_usage, lat, lng, is_active)
-            VALUES (:name, :code, :location, :manager_name, :phone, :capacity, :current_usage, :lat, :lng, 1)
-        """), {
-            **wh,
-            "current_usage": random.uniform(5000, wh["capacity"] * 0.6),
-            "lat": lat,
-            "lng": lng,
-        })
-    
-    session.commit()
-    print(f"  ✓ 插入 {len(CUMMINS_WAREHOUSES)} 个仓库")
-
-
-def seed_categories(session):
-    """插入产品分类"""
-    print("\n📦 插入产品分类...")
-    
-    for cat in CATEGORIES:
-        session.execute(text("""
-            INSERT INTO product_categories (name, code, description, is_active)
-            VALUES (:name, :code, :description, 1)
-        """), cat)
-    
-    session.commit()
-    print(f"  ✓ 插入 {len(CATEGORIES)} 个分类")
-
-
-def seed_products(session):
-    """插入产品"""
-    print("\n🔧 插入产品...")
-    
-    # 获取分类 ID 映射
-    result = session.execute(text("SELECT id, code FROM product_categories"))
-    cat_map = {row[1]: row[0] for row in result.fetchall()}
-    
-    for prod in PRODUCTS:
-        cat_id = cat_map.get(prod["category_code"], 1)
-        session.execute(text("""
-            INSERT INTO products (name, sku, part_number, engine_model, category_id, price, cost, manufacturer, unit, min_stock_level, is_active)
-            VALUES (:name, :sku, :part_number, :engine_model, :category_id, :price, :cost, 'Cummins', 'pcs', 10, 1)
-        """), {**prod, "category_id": cat_id})
-    
-    session.commit()
-    print(f"  ✓ 插入 {len(PRODUCTS)} 个产品")
-
-
-def seed_distributors(session):
-    """插入经销商"""
-    print("\n🏪 插入经销商...")
-    
-    for dist in DISTRIBUTORS:
-        session.execute(text("""
-            INSERT INTO distributors (name, code, contact_person, phone, region, address, credit_limit, is_active)
-            VALUES (:name, :code, :contact_person, :phone, :region, :address, 500000, 1)
-        """), dist)
-    
-    session.commit()
-    print(f"  ✓ 插入 {len(DISTRIBUTORS)} 个经销商")
-
-
-def seed_delivery_persons(session):
-    """插入司机/交付人"""
-    print("\n🚚 插入司机...")
-    
-    for dp in DELIVERY_PERSONS:
-        session.execute(text("""
-            INSERT INTO delivery_persons (name, phone, vehicle_number, destination, is_active)
-            VALUES (:name, :phone, :vehicle_number, :destination, 1)
-        """), dp)
-    
-    session.commit()
-    print(f"  ✓ 插入 {len(DELIVERY_PERSONS)} 个司机")
-
-
-def seed_inventory(session):
-    """插入库存数据"""
-    print("\n📊 插入库存数据...")
-    
-    # 获取产品和仓库 ID
-    products = session.execute(text("SELECT id FROM products")).fetchall()
-    warehouses = session.execute(text("SELECT id FROM warehouses")).fetchall()
-    
-    count = 0
-    for wh in warehouses:
+        # ============ 5. 库存 ============
+        print("📊 创建库存记录...")
+        inventories = []
         for prod in products:
-            if random.random() < 0.7:  # 70% 概率有库存
-                session.execute(text("""
-                    INSERT INTO inventories (product_id, warehouse_id, quantity, reserved_quantity, location_code)
-                    VALUES (:product_id, :warehouse_id, :quantity, :reserved, :location)
-                """), {
-                    "product_id": prod[0],
-                    "warehouse_id": wh[0],
-                    "quantity": random.randint(5, 200),
-                    "reserved": random.randint(0, 10),
-                    "location": f"{chr(65 + random.randint(0, 5))}-{random.randint(1, 20):02d}-{random.randint(1, 10):02d}"
-                })
-                count += 1
-    
-    session.commit()
-    print(f"  ✓ 插入 {count} 条库存记录")
+            for wh in warehouses:
+                qty = random.randint(0, 200)
+                reserved = random.randint(0, min(qty, 20))
+                loc_row = chr(65 + random.randint(0, 5))
+                loc_shelf = str(random.randint(1, 10)).zfill(2)
+                loc_pos = str(random.randint(1, 20)).zfill(2)
+                inv = Inventory(
+                    product_id=prod.id, warehouse_id=wh.id,
+                    quantity=qty, reserved_quantity=reserved,
+                    location_code=f"{loc_row}-{loc_shelf}-{loc_pos}",
+                )
+                inventories.append(inv)
+        db.add_all(inventories)
+        db.flush()
 
+        # ============ 6. 库存交易 ============
+        print("📝 创建库存交易记录...")
+        now = datetime.utcnow()
+        transactions = []
+        for i in range(60):
+            p = random.choice(products)
+            wh = random.choice(warehouses)
+            tx_type = random.choice(["IN", "IN", "IN", "OUT", "OUT", "ADJUST"])
+            qty = random.randint(1, 50) if tx_type != "ADJUST" else random.randint(-10, 10)
+            t = InventoryTransaction(
+                product_id=p.id, warehouse_id=wh.id,
+                transaction_type=tx_type, quantity=qty,
+                user_id=random.choice(users[:3]).id,
+                reference=f"TX-{(now - timedelta(days=random.randint(0, 30))).strftime('%Y%m%d')}-{i+1:03d}",
+                notes=f"{'入库' if tx_type == 'IN' else '出库' if tx_type == 'OUT' else '调整'}操作",
+                created_at=now - timedelta(days=random.randint(0, 30), hours=random.randint(0, 23)),
+            )
+            transactions.append(t)
+        db.add_all(transactions)
+        db.flush()
 
-def seed_waves(session):
-    """插入波次数据"""
-    print("\n🌊 插入波次数据...")
-    
-    wave_codes = []
-    for i in range(5):
-        wave_code = f"WAVE-{datetime.now().strftime('%Y%m%d')}-{i+1:03d}"
-        wave_codes.append(wave_code)
-        
-        session.execute(text("""
-            INSERT INTO waves (wave_code, carrier, region, order_count, total_quantity, priority, status)
-            VALUES (:code, :carrier, :region, 0, 0, :priority, :status)
-        """), {
-            "code": wave_code,
-            "carrier": random.choice(["顺丰", "德邦", "中通", "自有车队"]),
-            "region": random.choice(["四川", "重庆", "湖北", "陕西"]),
-            "priority": random.choice(["normal", "urgent"]),
-            "status": random.choice(["pending", "processing", "completed"]),
-        })
-    
-    session.commit()
-    print(f"  ✓ 插入 {len(wave_codes)} 个波次")
+        # ============ 7. 经销商 ============
+        print("🏢 创建经销商...")
+        distributors = [
+            Distributor(name="建兴机械设备有限公司", code="DIST001",
+                        contact_person="刘建国", phone="012-8881234", email="liu@jianxing.com",
+                        address="吉隆坡 Sri Petaling", region="雪隆区"),
+            Distributor(name="顺达汽配贸易", code="DIST002",
+                        contact_person="陈顺达", phone="012-7772345", email="chen@shunda.com",
+                        address="巴生 Klang", region="雪隆区"),
+            Distributor(name="北方机械工程", code="DIST003",
+                        contact_person="赵北方", phone="04-2223344", email="zhao@northeng.com",
+                        address="槟城 Butterworth", region="北部"),
+            Distributor(name="南星重工", code="DIST004",
+                        contact_person="黄星", phone="07-3334455", email="huang@nanxing.com",
+                        address="新山 Tebrau", region="南部"),
+            Distributor(name="东海柴机维修", code="DIST005",
+                        contact_person="林东海", phone="09-4445566", email="lin@donghai.com",
+                        address="关丹 Kuantan", region="东海岸"),
+            Distributor(name="Borneo Diesel Sdn Bhd", code="DIST006",
+                        contact_person="James Wong", phone="082-556677", email="james@borneodiesel.com",
+                        address="古晋 Kuching", region="东马"),
+        ]
+        db.add_all(distributors)
+        db.flush()
 
+        # ============ 8. 送货员 ============
+        print("🚚 创建送货员...")
+        delivery_persons = [
+            DeliveryPerson(name="阿里", phone="012-1112233", vehicle_number="WKL 1234", destination="雪隆区"),
+            DeliveryPerson(name="阿明", phone="012-3334455", vehicle_number="PAF 5678", destination="槟城"),
+            DeliveryPerson(name="小李", phone="012-5556677", vehicle_number="JHL 9012", destination="新山"),
+            DeliveryPerson(name="大卫", phone="012-7778899", vehicle_number="QKK 3456", destination="东海岸"),
+        ]
+        db.add_all(delivery_persons)
+        db.flush()
 
-def seed_orders(session):
-    """插入销售订单"""
-    print("\n📝 插入销售订单...")
-    
-    # 获取相关 ID
-    distributors = session.execute(text("SELECT id FROM distributors")).fetchall()
-    products = session.execute(text("SELECT id, name, price FROM products")).fetchall()
-    warehouses = session.execute(text("SELECT id FROM warehouses")).fetchall()
-    waves = session.execute(text("SELECT id FROM waves")).fetchall()
-    
-    count = 0
-    for i in range(20):
-        prod = random.choice(products)
-        qty = random.randint(1, 10)
-        unit_price = float(prod[2])
-        
-        order_code = f"SO-{datetime.now().strftime('%Y%m%d')}-{i+1:04d}"
-        wave_id = random.choice(waves)[0] if waves and random.random() < 0.8 else None
-        
-        session.execute(text("""
-            INSERT INTO sales_orders 
-            (order_code, distributor_id, product_id, product_name, quantity, unit_price, total_value, 
-             status, warehouse_id, wave_id, order_date)
-            VALUES (:order_code, :dist_id, :prod_id, :prod_name, :qty, :unit_price, :total, 
-                    :status, :wh_id, :wave_id, :order_date)
-        """), {
-            "order_code": order_code,
-            "dist_id": random.choice(distributors)[0],
-            "prod_id": prod[0],
-            "prod_name": prod[1],
-            "qty": qty,
-            "unit_price": unit_price,
-            "total": unit_price * qty,
-            "status": random.choice(["pending", "processing", "shipped", "completed"]),
-            "wh_id": random.choice(warehouses)[0],
-            "wave_id": wave_id,
-            "order_date": datetime.now() - timedelta(days=random.randint(0, 30)),
-        })
-        count += 1
-    
-    session.commit()
-    print(f"  ✓ 插入 {count} 个订单")
-    
-    # 更新波次订单数
-    session.execute(text("""
-        UPDATE waves w 
-        SET order_count = (SELECT COUNT(*) FROM sales_orders WHERE wave_id = w.id),
-            total_quantity = (SELECT COALESCE(SUM(quantity), 0) FROM sales_orders WHERE wave_id = w.id)
-    """))
-    session.commit()
+        # ============ 9. 销售订单 ============
+        print("🛒 创建销售订单...")
+        statuses = ["pending", "processing", "completed", "shipped"]
+        orders = []
+        for i in range(40):
+            p = random.choice(products)
+            d = random.choice(distributors)
+            dp = random.choice(delivery_persons)
+            qty = random.randint(1, 30)
+            unit_price = p.price
+            days_ago = random.randint(0, 60)
+            order_date = now - timedelta(days=days_ago)
+            status = random.choice(statuses)
+            o = SalesOrder(
+                order_code=f"SO-{order_date.strftime('%Y%m%d')}-{i+1:03d}",
+                distributor_id=d.id,
+                product_id=p.id,
+                product_name=p.name,
+                quantity=qty,
+                unit_price=unit_price,
+                total_value=round(qty * unit_price, 2),
+                status=status,
+                warehouse_id=random.choice(warehouses).id,
+                delivery_person_id=dp.id,
+                delivery_date=order_date + timedelta(days=random.randint(1, 7)),
+                completed_at=(order_date + timedelta(days=random.randint(2, 5))) if status == "completed" else None,
+                user_id=random.choice(users[:3]).id,
+                order_date=order_date,
+                delivery_address=d.address,
+            )
+            orders.append(o)
+        db.add_all(orders)
+        db.flush()
 
+        # ============ 10. 波次 ============
+        print("🌊 创建波次...")
+        waves = [
+            Wave(wave_code="WAVE-20260318-01", carrier="益康自有车队", region="雪隆区",
+                 order_count=5, total_quantity=45, priority="normal", status="completed",
+                 released_at=now - timedelta(days=3), completed_at=now - timedelta(days=2)),
+            Wave(wave_code="WAVE-20260318-02", carrier="第三方物流", region="北部",
+                 order_count=3, total_quantity=28, priority="urgent", status="processing",
+                 released_at=now - timedelta(hours=6)),
+            Wave(wave_code="WAVE-20260318-03", carrier="益康自有车队", region="南部",
+                 order_count=4, total_quantity=32, priority="normal", status="pending"),
+        ]
+        db.add_all(waves)
+        db.flush()
 
-def seed_shipments(session):
-    """插入运输单"""
-    print("\n🚛 插入运输单...")
-    
-    warehouses = session.execute(text("SELECT id, location FROM warehouses")).fetchall()
-    delivery_persons = session.execute(text("SELECT id FROM delivery_persons")).fetchall()
-    
-    for i in range(5):
-        wh = random.choice(warehouses)
-        dp = random.choice(delivery_persons)
-        
-        shipment_code = f"TMS-SH-{i+1:03d}"
-        
-        session.execute(text("""
-            INSERT INTO shipments 
-            (shipment_code, delivery_person_id, origin_warehouse_id, origin_address, destination_address,
-             total_distance, eta_minutes, status)
-            VALUES (:code, :dp_id, :wh_id, :origin, :dest, :distance, :eta, :status)
-        """), {
-            "code": shipment_code,
-            "dp_id": dp[0],
-            "wh_id": wh[0],
-            "origin": wh[1],
-            "dest": random.choice(["成都市武侯区", "重庆市渝北区", "昆明市官渡区", "西安市未央区"]),
-            "distance": random.uniform(100, 800),
-            "eta": random.randint(120, 600),
-            "status": random.choice(["planned", "loading", "in_transit", "delivered"]),
-        })
-    
-    session.commit()
-    print(f"  ✓ 插入 5 个运输单")
+        # ============ 11. 运输单 ============
+        print("🚛 创建运输单...")
+        shipments = [
+            Shipment(shipment_code="SHP-20260316-001",
+                     delivery_person_id=delivery_persons[0].id,
+                     origin_warehouse_id=warehouses[0].id,
+                     origin_address="吉隆坡 Cheras 益康总仓",
+                     destination_address="吉隆坡 Sri Petaling 建兴机械",
+                     origin_lat=3.0738, origin_lng=101.7328,
+                     destination_lat=3.0580, destination_lng=101.6870,
+                     departure_time=now - timedelta(days=2),
+                     estimated_arrival=now - timedelta(days=2, hours=-2),
+                     actual_arrival=now - timedelta(days=2, hours=-3),
+                     total_distance=15.5, eta_minutes=35, status="delivered"),
+            Shipment(shipment_code="SHP-20260318-001",
+                     delivery_person_id=delivery_persons[1].id,
+                     origin_warehouse_id=warehouses[1].id,
+                     origin_address="槟城 Georgetown 北部分仓",
+                     destination_address="槟城 Butterworth 北方机械",
+                     origin_lat=5.4141, origin_lng=100.3288,
+                     destination_lat=5.3990, destination_lng=100.3739,
+                     departure_time=now - timedelta(hours=3),
+                     estimated_arrival=now + timedelta(hours=1),
+                     total_distance=12.0, eta_minutes=25, status="in_transit"),
+            Shipment(shipment_code="SHP-20260318-002",
+                     delivery_person_id=delivery_persons[2].id,
+                     origin_warehouse_id=warehouses[2].id,
+                     origin_address="新山 Johor Bahru 南部分仓",
+                     destination_address="新山 Tebrau 南星重工",
+                     total_distance=8.5, eta_minutes=20, status="planned"),
+        ]
+        db.add_all(shipments)
+        db.flush()
 
+        # ============ 12. 通知 ============
+        print("🔔 创建通知...")
+        notifs = [
+            Notification(user_id=users[0].id, title="低库存预警",
+                         message="LF9009 机油滤清器库存不足，当前库存低于安全线", notification_type="inventory_alert",
+                         priority="high", reference_type="product", reference_id=products[4].id, action_url="/inventory"),
+            Notification(user_id=users[0].id, title="新订单提醒",
+                         message="建兴机械下了一笔新订单，订单金额 RM 12,500", notification_type="order",
+                         priority="normal", reference_type="order", action_url="/orders"),
+            Notification(user_id=users[1].id, title="运输完成",
+                         message="运输单 SHP-20260316-001 已送达", notification_type="order",
+                         priority="normal", reference_type="shipment", action_url="/shipments"),
+            Notification(user_id=users[0].id, title="系统更新",
+                         message="系统已完成每日库存盘点，共发现3处差异", notification_type="system",
+                         priority="normal"),
+            Notification(user_id=users[1].id, title="库存盘点提醒",
+                         message="北部分仓本月库存盘点即将到期，请安排人员执行盘点", notification_type="inventory_alert",
+                         priority="high", action_url="/inventory-management"),
+        ]
+        db.add_all(notifs)
+        db.flush()
 
-def main():
-    """主函数"""
-    print("=" * 60)
-    print("🌱 WMS 种子数据脚本")
-    print("=" * 60)
-    
-    engine = create_engine(DATABASE_URL)
-    Session = sessionmaker(bind=engine)
-    session = Session()
-    
-    try:
-        clear_data(session)
-        seed_warehouses(session)
-        seed_categories(session)
-        seed_products(session)
-        seed_distributors(session)
-        seed_delivery_persons(session)
-        seed_inventory(session)
-        seed_waves(session)
-        seed_orders(session)
-        seed_shipments(session)
-        
-        print("\n" + "=" * 60)
-        print("✅ 种子数据生成完成！")
-        print("=" * 60)
-        
+        # ============ 13. 活动日志 ============
+        print("📋 创建活动日志...")
+        activities = [
+            ActivityLog(activity_type="inventory", action="入库", item_name="LF9009 机油滤清器 x50",
+                        user_id=users[1].id, created_at=now - timedelta(hours=1)),
+            ActivityLog(activity_type="order", action="创建订单", item_name="SO-20260318-001",
+                        user_id=users[1].id, created_at=now - timedelta(hours=2)),
+            ActivityLog(activity_type="inventory", action="出库", item_name="HX35 涡轮增压器 x2",
+                        user_id=users[2].id, created_at=now - timedelta(hours=3)),
+            ActivityLog(activity_type="product", action="更新产品", item_name="6BT5.9 发动机总成 价格调整",
+                        user_id=users[0].id, created_at=now - timedelta(hours=5)),
+            ActivityLog(activity_type="alert", action="低库存警报", item_name="FF5052 燃油滤清器",
+                        user_id=users[0].id, created_at=now - timedelta(hours=8)),
+            ActivityLog(activity_type="order", action="完成订单", item_name="SO-20260315-012",
+                        user_id=users[1].id, created_at=now - timedelta(days=1)),
+            ActivityLog(activity_type="inventory", action="调拨", item_name="蓝至尊 CI-4 15W-40 x20 → 北部分仓",
+                        user_id=users[1].id, created_at=now - timedelta(days=1, hours=5)),
+            ActivityLog(activity_type="order", action="发货", item_name="SHP-20260316-001 → 建兴机械",
+                        user_id=users[2].id, created_at=now - timedelta(days=2)),
+        ]
+        db.add_all(activities)
+
+        # ============ 14. 仓库配置 ============
+        print("⚙️  创建仓库配置...")
+        config = WarehouseConfig(
+            warehouse_name="益康物流总仓",
+            location="吉隆坡 Cheras",
+            timezone="Asia/Kuala_Lumpur",
+            temperature_unit="celsius",
+            low_stock_threshold=10,
+        )
+        db.add(config)
+
+        db.commit()
+        print("\n✅ 种子数据初始化完成！")
+        print("=" * 50)
+        print(f"  👤 用户: {len(users)} 个")
+        print(f"  📂 分类: {len(categories)} 个")
+        print(f"  📦 产品: {len(products)} 个")
+        print(f"  🏭 仓库: {len(warehouses)} 个")
+        print(f"  📊 库存: {len(inventories)} 条")
+        print(f"  📝 交易: {len(transactions)} 条")
+        print(f"  🏢 经销商: {len(distributors)} 个")
+        print(f"  🚚 送货员: {len(delivery_persons)} 个")
+        print(f"  🛒 订单: {len(orders)} 个")
+        print(f"  🌊 波次: {len(waves)} 个")
+        print(f"  🚛 运输单: {len(shipments)} 个")
+        print(f"  🔔 通知: {len(notifs)} 条")
+        print(f"  📋 活动: {len(activities)} 条")
+        print("=" * 50)
+        print("\n📌 测试账号:")
+        print("  管理员: admin / admin123")
+        print("  经 理: manager / manager123")
+        print("  员 工: staff1 / staff123")
+        print("  测 试: tester / test123")
+
     except Exception as e:
-        session.rollback()
-        print(f"\n❌ 错误: {e}")
+        db.rollback()
+        print(f"❌ 错误: {e}")
         raise
     finally:
-        session.close()
+        db.close()
 
 
 if __name__ == "__main__":
-    main()
+    seed()

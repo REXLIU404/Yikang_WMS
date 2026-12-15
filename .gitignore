@@ -17,3 +17,8 @@ node_modules/
 .env
 .env.local
 .env.production
+
+# 数据库文件（不应提交，含真实数据）
+*.db
+*.sqlite
+*.sqlite3

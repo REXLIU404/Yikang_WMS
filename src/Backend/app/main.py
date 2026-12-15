@@ -10,11 +10,19 @@ WarehouseAI 后端主应用入口文件
 5. 配置静态文件服务（用于头像等资源）
 """
 
-from fastapi import FastAPI
+import json
+from typing import Optional, Tuple
+
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response
+from starlette.types import Scope
 from .api.v1 import api_router
 from app.core.config import settings
 from app.core.database import Base, engine
@@ -41,17 +49,66 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.exception_handler(RequestValidationError)
+async def request_validation_error_handler(request: Request, exc: RequestValidationError) -> Response:
+    """和 FastAPI 默认的 422 一样（detail 是错误列表），只有两处不同：
+
+    - 不回显 input：注册、改密码时那里面就是密码原文；
+    - 客户端发来单独的代理项（JSON 里的 "\\ud800"）时也能正常返回 422：
+      这种字符编码不成 UTF-8，默认处理器渲染响应时会抛错，变成 500。
+    """
+    errors = [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()]
+    content = {"detail": jsonable_encoder(errors)}
+    try:
+        return JSONResponse(status_code=422, content=content)
+    except UnicodeEncodeError:
+        # 只有这种情况才把非 ASCII 字符写成 \uXXXX 转义：JSON 照样合法，前端解析出来一样
+        body = json.dumps(content, ensure_ascii=True, separators=(",", ":"))
+        return Response(body, status_code=422, media_type="application/json")
+
+
 # 包含API路由
 app.include_router(api_router, prefix="/api/v1")
 
-# 配置静态文件服务
-# 获取static目录的绝对路径
+# /static 经 vite 代理、vercel rewrite 和前端同源，而登录 token 存在 localStorage 里：
+# 这里能被打开的 .html/.svg 就能读走 token。旧版产品图上传按客户端文件名取扩展名，
+# 磁盘上可能还留着这类文件，所以只对外提供图片，并禁止浏览器把任何响应当网页执行。
+STATIC_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+STATIC_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+}
+
+
+class ImageOnlyStaticFiles(StaticFiles):
+    """只提供图片文件的 StaticFiles：其他扩展名一律 404，响应带 nosniff 和 CSP sandbox。"""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        if Path(path).suffix.lower() not in STATIC_IMAGE_SUFFIXES:
+            raise StarletteHTTPException(status_code=404)
+        response = await super().get_response(path, scope)
+        response.headers.update(STATIC_SECURITY_HEADERS)
+        return response
+
+    def lookup_path(self, path: str) -> Tuple[str, Optional[os.stat_result]]:
+        # 路径里有 NUL（%00）、文件名超长时 os.stat 直接抛错，Starlette 0.27 会把它变成 500。
+        # 这种文件不可能存在：按"找不到"处理（404）。没权限（PermissionError）仍交给 Starlette 处理
+        if "\x00" in path:
+            return "", None
+        try:
+            return super().lookup_path(path)
+        except PermissionError:
+            raise
+        except OSError:
+            return "", None
+
+
+# 配置静态文件服务（头像、产品图片）
 static_dir = Path(__file__).parent / "static"
 static_dir.mkdir(exist_ok=True)  # 确保static目录存在
 (static_dir / "avatars").mkdir(exist_ok=True)  # 确保avatars子目录存在
 
-# 挂载静态文件服务
-app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+app.mount("/static", ImageOnlyStaticFiles(directory=str(static_dir)), name="static")
 
 @app.get("/")
 async def root():

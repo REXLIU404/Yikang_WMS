@@ -88,6 +88,10 @@ export const DraggableAI: React.FC<DraggableAIProps> = ({ hidden = false }) => {
   const handleSend = async () => {
     if (!input.trim()) return;
     const currentInput = input;
+    // 回答回来之前对话被清掉了（退出登录、换了用户）：这条回答和它的 conversation_id 不再写回，
+    // 不然会存进已经清空的对话，留给下一个用户
+    const epoch = useAIStore.getState().epoch;
+    const stale = () => useAIStore.getState().epoch !== epoch;
     addMessage(input, 'user');
     setInput('');
     setLoading(true);
@@ -95,6 +99,7 @@ export const DraggableAI: React.FC<DraggableAIProps> = ({ hidden = false }) => {
     try {
       // 调用真正的 Dify AI API
       const response = await apiService.aiChat(currentInput, conversationId ?? undefined, true);
+      if (stale()) return;
 
       // 保存对话ID用于多轮对话
       if (response.conversation_id) {
@@ -102,16 +107,18 @@ export const DraggableAI: React.FC<DraggableAIProps> = ({ hidden = false }) => {
       }
 
       addMessage(response.answer, 'assistant');
-    } catch (error: any) {
+    } catch (error) {
+      if (stale()) return;
       console.error('AI Chat error:', error);
       toast({
         title: 'AI 服务错误',
-        description: error.message || '无法连接到 AI 服务',
+        description: (error instanceof Error && error.message) || '无法连接到 AI 服务',
         variant: 'destructive',
       });
       addMessage('抱歉，我暂时无法处理您的请求。请稍后重试。', 'assistant');
     } finally {
-      setLoading(false);
+      // 清掉之后可能已经有新请求在等回答：别替它关掉"思考中"
+      if (!stale()) setLoading(false);
     }
   };
 

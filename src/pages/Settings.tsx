@@ -39,6 +39,7 @@ import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {useUIStore, useAuthStore} from "@/stores";
 import { apiService, UserResponse, WarehouseConfig as WarehouseConfigType } from '@/services/api';
+import { USERNAME_RULE, isValidUsername, passwordProblem } from '@/lib/userRules';
 const Settings = () => {
   const {
     theme: globalTheme,
@@ -229,9 +230,9 @@ const Settings = () => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    // 文件大小限制（5MB）
-    if (file.size > 5 * 1024 * 1024) {
-      showToast('图片大小不能超过 5MB', 'error');
+    // 文件大小限制（2MB，和后端 users.py 的上限一致）
+    if (file.size > 2 * 1024 * 1024) {
+      showToast('图片大小不能超过 2MB', 'error');
       return;
     }
 
@@ -283,6 +284,12 @@ const Settings = () => {
 
   // 保存个人资料
   const handleSaveProfile = async () => {
+    // 和后端一样只校验改过的用户名：规则出台前注册的老用户名原样保存不受影响
+    if (profileForm.username !== userData?.username && !isValidUsername(profileForm.username)) {
+      showToast(USERNAME_RULE, 'error');
+      return;
+    }
+
     try {
       setSaving(true);
       const updatedUser = await apiService.updateUserProfile(profileForm);
@@ -323,8 +330,9 @@ const Settings = () => {
       return;
     }
 
-    if (passwordForm.new_password.length < 8) {
-      showToast('新密码长度至少8位', 'error');
+    const problem = passwordProblem(passwordForm.new_password);
+    if (problem) {
+      showToast(`新${problem}`, 'error');
       return;
     }
 
@@ -499,7 +507,7 @@ const Settings = () => {
                         disabled={uploadingAvatar}
                       />
                       <span className="text-sm text-muted-foreground">
-                        支持 PNG / JPG / WEBP，最大 5MB
+                        支持 PNG / JPG / WEBP，最大 2MB
                       </span>
                     </div>
                   </div>

@@ -31,7 +31,7 @@ const Analytics: React.FC = () => {
       <div>
         <h1 className="text-3xl font-bold">智能分析概览</h1>
         <p className="text-sm text-muted-foreground">
-          来自知识检索的实时建议，用于支撑库存、服务与运营决策。
+          来自仓储知识库的参考建议（非实时业务数据），用于支撑库存、服务与运营决策。
         </p>
       </div>
 

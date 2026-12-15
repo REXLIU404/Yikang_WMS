@@ -75,14 +75,56 @@ export interface SalesOrder {
   updatedAt?: string;
 }
 
+export interface RAGSource {
+  id: string;
+  title: string;
+  category: string;
+  content: string;
+  /** 与问题的相似度(0~1) */
+  score?: number;
+  /** 来自知识库的哪个文件 */
+  source?: string;
+}
+
 export interface RAGQueryResponse {
   answer: string;
-  sources: Array<{
-    id: string;
-    title: string;
-    category: string;
-    content: string;
+  /** 没有检索到相关资料时为空数组 */
+  sources: RAGSource[];
+  /** 实际喂给模型的提示词（调试/学习用） */
+  prompt?: string;
+}
+
+export interface NLToSQLResponse {
+  question: string;
+  sql: string;
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  row_count: number;
+  /** 结果过大时只返回了前 row_count 行（后端停止读取），不代表总数 */
+  truncated?: boolean;
+}
+
+export interface SalesForecastResponse {
+  method: string;
+  product_id?: number;
+  history_days: number;
+  horizon_days: number;
+  history: Array<{ date: string; quantity: number; revenue: number }>;
+  forecast: Array<{
+    date: string;
+    predicted_quantity: number;
+    predicted_revenue: number;
   }>;
+  /** 窗口内没有一天完整的销量记录：forecast 只是占位的 0，不能当成"预计卖 0 件" */
+  insufficient_history?: boolean;
+  metrics: {
+    quantity_r_squared: number;
+    revenue_r_squared: number;
+    historical_order_days: number;
+    /** 实际参与拟合的天数：从第一笔订单当天起算，开卖前的日子不计入 */
+    fitted_days?: number;
+  };
+  limitations: string;
 }
 
 interface ProductDTO {
@@ -367,6 +409,47 @@ export interface SearchResult {
   url: string;
 }
 
+/**
+ * 把后端错误响应变成一句人能读的话。FastAPI 的 detail 可能是字符串，
+ * 也可能是 422 校验错误列表（[{loc, msg, ...}]）；不是 JSON 时原样返回。
+ */
+function readableErrorDetail(body: string): string {
+  try {
+    const detail: unknown = (JSON.parse(body) as { detail?: unknown } | null)?.detail;
+    if (typeof detail === 'string') {
+      return detail;
+    }
+    if (Array.isArray(detail)) {
+      const messages = detail
+        .map((item: unknown) =>
+          item && typeof item === 'object' && 'msg' in item ? String((item as { msg: unknown }).msg) : '',
+        )
+        .map((message) => message.replace(/^Value error, /, ''))
+        .filter(Boolean);
+      if (messages.length > 0) {
+        return messages.join('；');
+      }
+    }
+  } catch {
+    // 不是 JSON（如网关返回的 HTML 错误页）：原样返回
+  }
+  return body;
+}
+
+/**
+ * request() 遇到非 2xx 响应时抛的错：message 同以前（界面直接显示），另带 HTTP 状态码，
+ * 调用方据此区分登录失效（401/403）和网络错误、后端重启时的 5xx，不用去解析 message。
+ */
+export class ApiRequestError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+  }
+}
+
 class ApiService {
   private token: string | null = null;
 
@@ -411,8 +494,8 @@ class ApiService {
     });
 
     if (!response.ok) {
-      const detail = await response.text();
-      throw new Error(`Request failed (${response.status}): ${detail || response.statusText}`);
+      const detail = readableErrorDetail(await response.text());
+      throw new ApiRequestError(response.status, `Request failed (${response.status}): ${detail || response.statusText}`);
     }
 
     if (response.status === 204) {
@@ -558,7 +641,7 @@ class ApiService {
     });
 
     if (!response.ok) {
-      const detail = await response.text();
+      const detail = readableErrorDetail(await response.text());
       throw new Error(`图片上传失败 (${response.status}): ${detail || response.statusText}`);
     }
 
@@ -746,6 +829,26 @@ class ApiService {
     });
   }
 
+  async queryDatabase(question: string, maxRows = 100): Promise<NLToSQLResponse> {
+    return this.request<NLToSQLResponse>('/api/v1/ai/nl-to-sql', {
+      method: 'POST',
+      body: JSON.stringify({ question, max_rows: maxRows }),
+    });
+  }
+
+  async getSalesForecast(
+    historyDays = 30,
+    horizonDays = 7,
+    productId?: number,
+  ): Promise<SalesForecastResponse> {
+    const params = new URLSearchParams({
+      history_days: historyDays.toString(),
+      horizon_days: horizonDays.toString(),
+    });
+    if (productId !== undefined) params.set('product_id', productId.toString());
+    return this.request<SalesForecastResponse>(`/api/v1/ai/sales-forecast?${params.toString()}`);
+  }
+
   async getProductCategories(): Promise<ProductCategory[]> {
     const data = await this.request<ProductCategoryDTO[]>('/api/v1/products/categories');
     return data.map((item) => ({
@@ -875,7 +978,7 @@ class ApiService {
     });
 
     if (!response.ok) {
-      const detail = await response.text();
+      const detail = readableErrorDetail(await response.text());
       throw new Error(`Upload failed (${response.status}): ${detail || response.statusText}`);
     }
 
@@ -1330,12 +1433,14 @@ class ApiService {
     conversation_id: string;
     message_id?: string;
     suggestions: string[];
+    sources?: RAGSource[];
   }> {
     return this.request<{
       answer: string;
       conversation_id: string;
       message_id?: string;
       suggestions: string[];
+      sources?: RAGSource[];
     }>('/api/v1/ai/chat', {
       method: 'POST',
       body: JSON.stringify({

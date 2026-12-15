@@ -9,9 +9,11 @@ from app.core.dependencies import (  # noqa: F401
     oauth2_scheme,
     get_current_user,
     get_current_active_user,
+    get_current_active_user_id,
     get_current_active_superuser,
     require_admin,
     require_manager_or_above,
+    require_manager_or_above_id,
     require_staff_or_above,
 )
 
@@ -19,8 +21,10 @@ __all__ = [
     "oauth2_scheme",
     "get_current_user",
     "get_current_active_user",
+    "get_current_active_user_id",
     "get_current_active_superuser",
     "require_admin",
     "require_manager_or_above",
+    "require_manager_or_above_id",
     "require_staff_or_above",
 ]

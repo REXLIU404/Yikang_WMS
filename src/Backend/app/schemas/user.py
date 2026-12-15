@@ -11,9 +11,57 @@
 6. 登录和令牌相关模型
 """
 
-from pydantic import BaseModel, EmailStr, Field
+import re
+from pydantic import BaseModel, EmailStr, Field, TypeAdapter, ValidationError, field_validator
 from typing import Optional, Dict, Any
 from datetime import datetime
+
+# 用户名只允许常见可见字符：零宽字符、方向控制符等看不见的字符
+# 能注册出和 "admin" 长得一模一样的账号，用来冒充管理员
+_USERNAME_PATTERN = re.compile(r"[A-Za-z0-9_.\-一-鿿]{3,50}")
+USERNAME_RULE = "用户名只能包含字母、数字、汉字和 _ . -，长度 3-50"
+
+# bcrypt 只使用密码的前 72 个字节，超出部分会被悄悄忽略
+MAX_PASSWORD_BYTES = 72
+PASSWORD_BYTES_RULE = "密码不能超过 72 个字节（约 72 个英文字符或 24 个汉字）"
+# bcrypt 也不接受 NUL 字节：放过去的话哈希时抛异常，接口变成 500
+PASSWORD_NUL_RULE = "密码不能包含空字符（\\0）"
+
+_EMAIL = TypeAdapter(EmailStr)
+
+
+def is_valid_username(value: str) -> bool:
+    return _USERNAME_PATTERN.fullmatch(value) is not None
+
+
+MAX_EMAIL_LENGTH = 100  # users.email 是 String(100)
+
+
+def normalize_email(value: str) -> str:
+    """按注册时（EmailStr）的规则校验邮箱并返回规范化后的写法；不合法时抛 ValueError。
+
+    长度按规范化之后、真正存进库的值算：NFC 会把一个字符展开成几个（U+FB2C → 3 个码位），
+    只查输入长度的话，61 个字符的输入能存出 103 个字符，MySQL 严格模式下就是 500。
+    """
+    try:
+        normalized = _EMAIL.validate_python(value)
+    except ValidationError as exc:
+        raise ValueError(exc.errors()[0]["msg"]) from exc
+    if len(normalized) > MAX_EMAIL_LENGTH:
+        raise ValueError(f"规范化后超过 {MAX_EMAIL_LENGTH} 个字符")
+    return normalized
+
+
+def _check_password_bytes(value: Optional[str]) -> Optional[str]:
+    """密码要能交给 bcrypt：不含 NUL，且不超过 72 个字节。"""
+    if value is None:
+        return value
+    if "\x00" in value:
+        raise ValueError(PASSWORD_NUL_RULE)
+    if len(value.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        raise ValueError(PASSWORD_BYTES_RULE)
+    return value
+
 
 # 基础用户模型
 class UserBase(BaseModel):
@@ -29,6 +77,29 @@ class UserCreate(UserBase):
     password: str
     role: Optional[str] = "staff"  # 默认角色为 staff
 
+    _password_bytes = field_validator("password")(_check_password_bytes)
+
+# 公开注册模型（用于 POST /auth/register）
+class UserRegister(BaseModel):
+    """公开注册只接受这些字段并做格式校验；没有 role，请求体里带 role 会被忽略。
+
+    长度上限与 users 表列宽一致（username/email/phone/full_name）。
+    """
+    username: str = Field(..., min_length=3, max_length=50)
+    email: EmailStr = Field(..., max_length=100)
+    password: str = Field(..., min_length=8, description="密码 8 位以上、不超过 72 个字节")
+    phone: Optional[str] = Field(None, max_length=20)
+    full_name: Optional[str] = Field(None, max_length=100)
+
+    _password_bytes = field_validator("password")(_check_password_bytes)
+
+    @field_validator("username")
+    @classmethod
+    def _username_chars(cls, value: str) -> str:
+        if not is_valid_username(value):
+            raise ValueError(USERNAME_RULE)
+        return value
+
 # 更新用户模型
 class UserUpdate(BaseModel):
     """更新用户模型，所有字段均为可选以支持部分更新"""
@@ -41,11 +112,18 @@ class UserUpdate(BaseModel):
     is_active: Optional[bool] = None
     is_superuser: Optional[bool] = None
 
+    _password_bytes = field_validator("password")(_check_password_bytes)
+
 # 用户个人资料更新模型（用于 PUT /users/me）
 class UserProfileUpdate(BaseModel):
-    """用户个人资料更新模型 - 允许所有用户更新自己的信息"""
-    username: Optional[str] = Field(None, min_length=3, max_length=50)
-    email: Optional[EmailStr] = None
+    """用户个人资料更新模型 - 允许所有用户更新自己的信息
+
+    前端保存时总会带上没改的用户名和邮箱，而规则收紧前注册的老账号，
+    这两项可能不符合现在的规则。所以这里只限制长度（与 users 表列宽一致），
+    格式只在"真的改了"时由接口校验（见 api/v1/users.py update_user_profile）。
+    """
+    username: Optional[str] = Field(None, max_length=50)
+    email: Optional[str] = Field(None, max_length=100)
     phone: Optional[str] = Field(None, max_length=20)
     full_name: Optional[str] = Field(None, max_length=100)
     language: Optional[str] = Field(None, pattern="^(zh-CN|en-US)$")
@@ -69,7 +147,9 @@ class UserInDB(UserBase):
 class UserPasswordUpdate(BaseModel):
     """用户密码更新模型"""
     current_password: str
-    new_password: str = Field(..., min_length=8, description="新密码至少8位")
+    new_password: str = Field(..., min_length=8, description="新密码 8 位以上、不超过 72 个字节")
+
+    _password_bytes = field_validator("new_password")(_check_password_bytes)
 
 # 头像上传响应模型
 class AvatarUploadResponse(BaseModel):
