@@ -3,10 +3,12 @@
 
 该模块定义了用户认证相关的 API 路由。
 主要功能：
-1. 用户登录（JWT 令牌生成）
-2. 用户注册
+1. POST /auth/login     用户登录（JWT 令牌生成）；待审批或停用的账号不能登录
+2. POST /auth/register  公开注册：建出待审批（is_active=False）的 staff 账号并提醒管理员，
+                        管理员审批（POST /users/{id}/approve）后才能登录
 """
 
+import logging
 from datetime import timedelta
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
@@ -15,10 +17,16 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import create_user_token
 from app.crud import user as user_crud
-from app.schemas.user import Token, UserCreate, UserInDB, UserRegister
+from app.schemas.user import Token, UserInDB, UserRegister
+from app.services.account_service import create_account, notify_admins_of_registration
+
+logger = logging.getLogger(__name__)
 
 # 创建路由实例
 router = APIRouter()
+
+# 待审批和停用都是 is_active=False（没有单独的状态列），提示里两种情况都要说到
+INACTIVE_LOGIN_DETAIL = "账号还没有通过管理员审批，或已被停用，请联系管理员"
 
 @router.post("/login", response_model=Token)
 def login(
@@ -50,9 +58,10 @@ def login(
             headers={"WWW-Authenticate": "Bearer"},
         )
     elif not user_crud.is_active(user):
+        # 密码对了才走到这里：密码错一律是上面的 401，不透露账号在等审批
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Inactive user"
+            detail=INACTIVE_LOGIN_DETAIL,
         )
     
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
@@ -67,47 +76,28 @@ def register_user(
     user_in: UserRegister
 ):
     """
-    用户注册接口
+    用户注册接口（公开）
 
-    创建新用户账户。新用户默认角色为 staff（只读权限）。
+    建出来的是待审批账号：角色固定为 staff（只读权限），is_active=False，
+    管理员审批（POST /users/{id}/approve）之后才能登录，拒绝（POST /users/{id}/reject）则删除。
+    没有单独的状态列：生产库只靠 create_all 建表、加不了列，待审批和停用共用 is_active=False。
+    账号提交后提醒管理员审批；提醒发送失败只记日志，不影响注册结果。
 
     Args:
         db: 数据库会话依赖
-        user_in: 用户创建数据
+        user_in: 用户注册数据
 
     Returns:
-        UserInDB: 创建的用户信息
+        UserInDB: 创建的用户信息（is_active 为 false）
 
     Raises:
-        HTTPException: 用户名或邮箱已存在时抛出 400 错误
+        HTTPException: 用户名、邮箱或手机号已被使用时抛 400 错误
     """
-    # 检查用户名是否已存在
-    user = user_crud.get_by_username(db, username=user_in.username)
-    if user:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="用户名已被使用",
-        )
-
-    # 检查邮箱是否已存在
-    user = user_crud.get_by_email(db, email=user_in.email)
-    if user:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="邮箱已被注册",
-        )
-
-    # 检查手机号是否已存在（如果提供了手机号）
-    if user_in.phone:
-        user = user_crud.get_by_phone(db, phone=user_in.phone)
-        if user:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="手机号已被注册",
-            )
-
-    # 安全：公开注册接口强制使用最低权限角色 staff，
-    # UserRegister 本身没有 role 字段，客户端在请求体里自带 role=admin 会被忽略。
-    # 管理员/经理账号应由已认证管理员通过专用接口或种子脚本创建。
-    user = user_crud.create(db, obj_in=UserCreate(**user_in.model_dump(), role="staff"))
-    return user
+    # 安全：UserRegister 本身没有 role 字段，客户端在请求体里自带 role=admin 会被忽略。
+    # 管理员/经理账号由管理员建号（POST /users/）或审批时指定角色
+    user = create_account(db, user_in, role="staff", is_active=False)
+    # 先定下返回内容：发提醒出错回滚后，user 对象会过期
+    result = UserInDB.model_validate(user)
+    logger.info("新注册账号 %s 待审批", result.id)
+    notify_admins_of_registration(db, result.id)
+    return result

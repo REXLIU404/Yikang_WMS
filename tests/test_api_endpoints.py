@@ -197,9 +197,50 @@ class APITestCase(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
 
+    def test_email_validation_errors_are_chinese_and_still_normalise(self):
+        """浏览器放行、EmailStr 不认的邮箱（zhang@qq、a@b.local）以前回的是英文句子，前端原样显示。
+        注册和管理员建号都要回中文；合法邮箱仍按 EmailStr 的规则规范化（域名小写）后存库。"""
+        from app.schemas.user import _EMAIL
+
+        admin = self._login("boss")
+        for index, email in enumerate(("zhang@qq", "a@b.local")):
+            for route, send in (
+                ("注册", lambda payload: self._request("post", "/api/v1/auth/register", json=payload)),
+                ("管理员建号", lambda payload: self._admin_create(payload, headers=admin)),
+            ):
+                with self.subTest(route=route, email=email):
+                    payload = {"username": f"bademail{index}", "email": email, "password": "longenough1"}
+                    response = send(payload)
+                    self.assertEqual(response.status_code, 422, response.text)
+                    messages = [error["msg"] for error in response.json()["detail"] if error["loc"][-1] == "email"]
+                    self.assertEqual(len(messages), 1, response.text)
+                    self.assertIn("邮箱格式不正确", messages[0])
+                    self.assertNotIn("valid email", messages[0])
+                    self.assertIsNone(self._account(payload["username"]))
+
+        mixed = "Mixed.Case@EXAMPLE.COM"
+        expected = _EMAIL.validate_python(mixed)
+        self.assertNotEqual(expected, mixed)  # 确认这个例子真的会被规范化
+        response = self._register("mixedcase", email=mixed)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["email"], expected)
+        session = SessionLocal()
+        try:
+            self.assertEqual(session.query(User.email).filter(User.username == "mixedcase").scalar(), expected)
+        finally:
+            session.close()
+        created = self._admin_create(
+            {"username": "mixedcase2", "email": "Other.Case@EXAMPLE.COM", "password": "longenough1"}, headers=admin
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(created.json()["email"], _EMAIL.validate_python("Other.Case@EXAMPLE.COM"))
+
     def _register_and_login(self, username: str) -> dict:
         account = {"username": username, "email": f"{username}@example.com", "password": "longenough1"}
-        self.assertEqual(self._request("post", "/api/v1/auth/register", json=account).status_code, 200)
+        response = self._request("post", "/api/v1/auth/register", json=account)
+        self.assertEqual(response.status_code, 200)
+        # 新注册的账号要管理员审批后才能登录
+        self._approve_ok(response.json()["id"])
         token = self._request(
             "post",
             "/api/v1/auth/login",
@@ -251,7 +292,9 @@ class APITestCase(unittest.TestCase):
 
     def test_change_password_rejects_passwords_longer_than_72_bytes(self):
         account = {"username": "longpw", "email": "longpw@example.com", "password": "longenough1"}
-        self.assertEqual(self._request("post", "/api/v1/auth/register", json=account).status_code, 200)
+        response = self._request("post", "/api/v1/auth/register", json=account)
+        self.assertEqual(response.status_code, 200)
+        self._approve_ok(response.json()["id"])
         token = self._request(
             "post",
             "/api/v1/auth/login",
@@ -266,6 +309,1049 @@ class APITestCase(unittest.TestCase):
             headers={"Authorization": f"Bearer {token}"},
         )
         self.assertEqual(response.status_code, 422, response.text)
+
+    # --- 注册审批与管理员建号 ---
+
+    PENDING_LOGIN_DETAIL = "账号还没有通过管理员审批，或已被停用，请联系管理员"
+    RACE_DUPLICATE_DETAIL = "用户名、邮箱或手机号已被使用"
+
+    def _register(self, username: str, **fields):
+        account = {"username": username, "email": f"{username}@example.com", "password": "longenough1", **fields}
+        return self._request("post", "/api/v1/auth/register", json=account)
+
+    def _password_login(self, username: str, password: str = "longenough1"):
+        return self._request(
+            "post",
+            "/api/v1/auth/login",
+            data={"username": username, "password": password},
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        )
+
+    def _approve(self, user_id: int, body=None, headers=None):
+        kwargs = {} if body is None else {"json": body}
+        return self._request(
+            "post", f"/api/v1/users/{user_id}/approve", headers=headers or self._login("boss"), **kwargs
+        )
+
+    def _approve_ok(self, user_id: int) -> None:
+        response = self._approve(user_id)
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def _reject(self, user_id: int, headers=None):
+        return self._request("post", f"/api/v1/users/{user_id}/reject", headers=headers or self._login("boss"))
+
+    def _admin_create(self, payload: dict, headers=None):
+        return self._request("post", "/api/v1/users/", json=payload, headers=headers or self._login("boss"))
+
+    def _list_users(self, query: str = "") -> list:
+        response = self._request("get", f"/api/v1/users/?limit=1000{query}", headers=self._login("boss"))
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def _account(self, username: str):
+        """直接查库：(role, is_active)；账号不存在时为 None。"""
+        session = SessionLocal()
+        try:
+            row = session.query(User.role, User.is_active).filter(User.username == username).first()
+            return None if row is None else (row.role, row.is_active)
+        finally:
+            session.close()
+
+    def _approval_notifications(self, user_id: int, *, unread_only: bool) -> list:
+        """直接查库：某人收到的注册审批提醒（不受通知接口分页限制）。"""
+        from app.models.notification import Notification
+
+        session = SessionLocal()
+        try:
+            query = session.query(Notification).filter(
+                Notification.user_id == user_id,
+                Notification.notification_type == "approval",
+                Notification.reference_type == "user",
+            )
+            if unread_only:
+                query = query.filter(Notification.is_read == False)  # noqa: E712
+            return [(row.id, row.reference_id, row.title, row.message) for row in query.order_by(Notification.id)]
+        finally:
+            session.close()
+
+    def _notification_is_read(self, notification_id: int) -> bool:
+        from app.models.notification import Notification
+
+        session = SessionLocal()
+        try:
+            return bool(session.query(Notification.is_read).filter(Notification.id == notification_id).scalar())
+        finally:
+            session.close()
+
+    def _mark_notification_read(self, notification_id: int) -> None:
+        from app.models.notification import Notification
+
+        session = SessionLocal()
+        try:
+            session.query(Notification).filter(Notification.id == notification_id).update({"is_read": True})
+            session.commit()
+        finally:
+            session.close()
+
+    def _pending_looking_ids(self) -> set:
+        """直接查库：看起来是待审批注册申请的账号（没启用、角色是 staff 或 NULL、没有头像）。"""
+        from sqlalchemy import or_
+
+        session = SessionLocal()
+        try:
+            rows = session.query(User.id).filter(
+                User.is_active.isnot(True), or_(User.role == "staff", User.role.is_(None)), User.avatar_url.is_(None)
+            )
+            return {row.id for row in rows}
+        finally:
+            session.close()
+
+    def test_registration_creates_a_pending_staff_account(self):
+        """公开注册只建待审批（停用）的 staff 账号：请求体里自带的 role、is_active 都不算数。"""
+        response = self._register("pendingone", role="admin", is_active=True, is_superuser=True)
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual((body["role"], body["is_active"], body["is_superuser"]), ("staff", False, False))
+        self.assertEqual(self._account("pendingone"), ("staff", False))
+
+    def test_pending_account_logs_in_only_after_approval(self):
+        """密码对但没审批：400 并说明原因。密码错：和以前一样是 401，不透露账号在等审批。"""
+        user_id = self._register("pendinglogin").json()["id"]
+
+        response = self._password_login("pendinglogin")
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["detail"], self.PENDING_LOGIN_DETAIL)
+
+        for username in ("pendinglogin", "nosuchaccount"):
+            with self.subTest(username=username):
+                response = self._password_login(username, "wrongpassword")
+                self.assertEqual(response.status_code, 401, response.text)
+                self.assertEqual(response.json(), {"detail": "Incorrect username or password"})
+                self.assertEqual(response.headers["www-authenticate"], "Bearer")
+
+        approved = self._approve(user_id)
+        self.assertEqual(approved.status_code, 200, approved.text)
+        body = approved.json()
+        self.assertEqual((body["id"], body["is_active"], body["role"]), (user_id, True, "staff"))
+
+        response = self._password_login("pendinglogin")
+        self.assertEqual(response.status_code, 200, response.text)
+        headers = {"Authorization": f"Bearer {response.json()['access_token']}"}
+        self.assertEqual(self._my_id(headers), user_id)
+
+    def test_approval_applies_the_optional_role(self):
+        cases = (
+            ("不带请求体", None, "staff"),
+            ("空对象", {}, "staff"),
+            ("role 为 null", {"role": None}, "staff"),
+            ("仓库管理员", {"role": "manager"}, "manager"),
+            ("测试员", {"role": "tester"}, "tester"),
+            ("管理员", {"role": "admin"}, "admin"),
+        )
+        for index, (case, body, role) in enumerate(cases):
+            with self.subTest(case=case):
+                username = f"approverole{index}"
+                user_id = self._register(username).json()["id"]
+                response = self._approve(user_id, body)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual((response.json()["role"], response.json()["is_active"]), (role, True))
+
+                login = self._password_login(username)
+                self.assertEqual(login.status_code, 200, login.text)
+                me = self._request(
+                    "get", "/api/v1/users/me", headers={"Authorization": f"Bearer {login.json()['access_token']}"}
+                )
+                self.assertEqual(me.json()["role"], role)
+
+    def test_approving_an_active_account_is_a_conflict(self):
+        user_id = self._register("approvetwice").json()["id"]
+        self._approve_ok(user_id)
+        again = self._approve(user_id, {"role": "admin"})
+        self.assertEqual(again.status_code, 409, again.text)
+        self.assertEqual(again.json()["detail"], "该账号已经启用，不需要审批")
+        # 重复审批不能顺手把角色改掉
+        self.assertEqual(self._account("approvetwice"), ("staff", True))
+
+        response = self._approve(self._my_id(self.auth_headers))
+        self.assertEqual(response.status_code, 409, response.text)
+
+    def test_approve_and_reject_unknown_accounts_are_404(self):
+        for action in ("approve", "reject"):
+            with self.subTest(action=action):
+                response = self._request("post", f"/api/v1/users/987654/{action}", headers=self._login("boss"))
+                self.assertEqual(response.status_code, 404, response.text)
+                self.assertEqual(response.json()["detail"], "用户不存在")
+
+    def test_account_management_routes_are_admin_only(self):
+        user_id = self._register("guardedpending").json()["id"]
+        new_account = {
+            "username": "sneakyadmin",
+            "email": "sneakyadmin@example.com",
+            "password": "longenough1",
+            "role": "admin",
+        }
+        routes = (
+            ("get", "/api/v1/users/", {}),
+            ("get", "/api/v1/users/?is_active=false", {}),
+            ("post", "/api/v1/users/", {"json": new_account}),
+            ("post", f"/api/v1/users/{user_id}/approve", {}),
+            ("post", f"/api/v1/users/{user_id}/approve", {"json": {"role": "admin"}}),
+            ("post", f"/api/v1/users/{user_id}/reject", {}),
+        )
+        callers = (("staff", self.auth_headers, 403), ("anonymous", {}, 401))
+        for method, path, kwargs in routes:
+            for caller, headers, expected in callers:
+                with self.subTest(method=method, path=path, body=kwargs.get("json"), caller=caller):
+                    response = self._request(method, path, headers=headers, **kwargs)
+                    self.assertEqual(response.status_code, expected, response.text)
+        self.assertEqual(self._account("guardedpending"), ("staff", False))
+        self.assertIsNone(self._account("sneakyadmin"))
+
+    def test_unknown_roles_are_rejected(self):
+        user_id = self._register("badrolepending").json()["id"]
+        for role in ("superadmin", "Admin", "", 1):
+            with self.subTest(role=role):
+                response = self._approve(user_id, {"role": role})
+                self.assertEqual(response.status_code, 422, response.text)
+                new_account = {"username": "badrolenew", "email": "badrolenew@example.com", "password": "longenough1"}
+                response = self._admin_create({**new_account, "role": role})
+                self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(self._account("badrolepending"), ("staff", False))
+        self.assertIsNone(self._account("badrolenew"))
+
+    def test_user_list_filters_by_activation_state(self):
+        pending_id = self._register("listpending").json()["id"]
+        everyone = self._list_users()
+        pending = self._list_users("&is_active=false")
+        active = self._list_users("&is_active=true")
+
+        def ids(rows):
+            return [row["id"] for row in rows]
+
+        for rows in (everyone, pending, active):
+            self.assertEqual(ids(rows), sorted(ids(rows)))
+        self.assertIn(pending_id, ids(pending))
+        self.assertNotIn(pending_id, ids(active))
+        self.assertTrue(all(row["is_active"] is False for row in pending))
+        self.assertTrue(all(row["is_active"] is True for row in active))
+        self.assertTrue({"boss", "manager"} <= {row["username"] for row in active})
+        self.assertEqual(sorted(ids(pending) + ids(active)), ids(everyone))
+
+        # 分页参数照旧：在筛选、排序之后生效
+        response = self._request(
+            "get", "/api/v1/users/?is_active=false&skip=1&limit=1", headers=self._login("boss")
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(ids(response.json()), ids(pending)[1:2])
+
+    def test_rejecting_deletes_the_pending_account_and_frees_its_name(self):
+        from app.models.notification import Notification
+
+        user_id = self._register("rejectme").json()["id"]
+        # 账号自己的通知不算业务记录，不能挡住拒绝
+        session = SessionLocal()
+        try:
+            session.add(Notification(user_id=user_id, title="t", message="m", notification_type="system"))
+            session.commit()
+        finally:
+            session.close()
+
+        response = self._reject(user_id)
+        self.assertEqual(response.status_code, 204, response.text)
+        self.assertEqual(response.content, b"")
+        self.assertIsNone(self._account("rejectme"))
+        self.assertNotIn(user_id, [row["id"] for row in self._list_users()])
+        self.assertEqual(self._password_login("rejectme").status_code, 401)
+        self.assertEqual(self._reject(user_id).status_code, 404)
+
+        # 用户名和邮箱都空出来了
+        again = self._register("rejectme")
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertFalse(again.json()["is_active"])
+
+    def test_rejecting_an_active_account_is_refused(self):
+        response = self._reject(self._my_id(self.auth_headers))
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["detail"], "只能拒绝待审批的账号")
+        self.assertEqual(self._password_login("manager", "secret").status_code, 200)
+
+        user_id = self._register("approvedkeep").json()["id"]
+        self._approve_ok(user_id)
+        self.assertEqual(self._reject(user_id).status_code, 409)
+        self.assertEqual(self._password_login("approvedkeep").status_code, 200)
+
+    def test_reject_keeps_accounts_that_have_records(self):
+        """手工停用的老账号可能已有业务记录，MySQL 的外键不让删：回 409 而不是 500，账号原样保留。"""
+        from sqlalchemy.exc import IntegrityError
+        from sqlalchemy.orm import Query, Session
+
+        user_id = self._register("hasrecords").json()["id"]
+        admin = self._login("boss")
+        error = IntegrityError("DELETE FROM users", {}, Exception("FOREIGN KEY constraint failed"))
+        # 删除是条件式的批量 DELETE（Query.delete，当场执行），提交是 Session.commit
+        for target, step in ((Query, "delete"), (Session, "commit")):
+            with self.subTest(step=step):
+                with patch.object(target, step, side_effect=error):
+                    response = self._reject(user_id, headers=admin)
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(response.json()["detail"], "该账号已有业务记录，不能删除")
+                self.assertEqual(self._account("hasrecords"), ("staff", False))
+        self.assertEqual(self._reject(user_id, headers=admin).status_code, 204)
+
+    def test_admin_creates_active_accounts(self):
+        response = self._admin_create(
+            {
+                "username": "createdmgr",
+                "email": "createdmgr@example.com",
+                "password": "longenough1",
+                "phone": "13900000001",
+                "full_name": "新经理",
+                "role": "manager",
+                "is_active": False,
+                "is_superuser": True,
+            }
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        body = response.json()
+        self.assertEqual(
+            (body["username"], body["role"], body["is_active"], body["is_superuser"], body["phone"], body["full_name"]),
+            ("createdmgr", "manager", True, False, "13900000001", "新经理"),
+        )
+        login = self._password_login("createdmgr")
+        self.assertEqual(login.status_code, 200, login.text)
+        me = self._request(
+            "get", "/api/v1/users/me", headers={"Authorization": f"Bearer {login.json()['access_token']}"}
+        )
+        self.assertEqual((me.json()["id"], me.json()["role"]), (body["id"], "manager"))
+
+        response = self._admin_create(
+            {"username": "createdstaff", "email": "createdstaff@example.com", "password": "longenough1"}
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual((response.json()["role"], response.json()["is_active"]), ("staff", True))
+
+    def test_registration_and_admin_create_reject_duplicates(self):
+        base = {"username": "dupcheck", "email": "dupcheck@example.com", "password": "longenough1"}
+        cases = {
+            "用户名已被使用": {**base, "username": "manager"},
+            "邮箱已被注册": {**base, "email": "boss@example.com"},
+            "手机号已被注册": {**base, "phone": "13800019999"},
+        }
+        admin = self._login("boss")
+        for detail, payload in cases.items():
+            for route in ("register", "admin"):
+                with self.subTest(detail=detail, route=route):
+                    if route == "register":
+                        response = self._request("post", "/api/v1/auth/register", json=payload)
+                    else:
+                        response = self._admin_create(payload, headers=admin)
+                    self.assertEqual(response.status_code, 400, response.text)
+                    self.assertEqual(response.json()["detail"], detail)
+        self.assertIsNone(self._account("dupcheck"))
+
+    def test_admin_create_validates_like_registration(self):
+        good = {"username": "validnew", "email": "validnew@example.com", "password": "longenough1"}
+        bad_payloads = {
+            "密码太短": {**good, "password": "1234567"},
+            "密码超过 72 字节": {**good, "password": "a" * 73},
+            "中文密码超过 72 字节": {**good, "password": "密" * 25},
+            "密码含空字符": {**good, "password": "longenough\x00"},
+            "用户名太短": {**good, "username": "ab"},
+            "用户名含方向控制符": {**good, "username": "admin‮"},
+            "用户名含零宽字符": {**good, "username": "bo​ss"},
+            "邮箱格式错误": {**good, "email": "not-an-email"},
+            "手机号过长": {**good, "phone": "1" * 21},
+            "全名过长": {**good, "full_name": "名" * 101},
+        }
+        admin = self._login("boss")
+        for case, payload in bad_payloads.items():
+            with self.subTest(case=case):
+                response = self._admin_create(payload, headers=admin)
+                self.assertEqual(response.status_code, 422, response.text)
+        self.assertIsNone(self._account("validnew"))
+        self.assertIsNone(self._account("admin‮"))
+
+    def test_duplicates_that_slip_past_the_prechecks_are_400_not_500(self):
+        """两个请求同时注册同一个用户名：查重都没查到，提交时才撞上唯一约束，也要回 400 而不是 500。"""
+        from app.crud.user import user as user_crud
+
+        payloads = {
+            "用户名": {"username": "manager", "email": "racer1@example.com", "password": "longenough1"},
+            "邮箱": {"username": "racer2", "email": "manager@example.com", "password": "longenough1"},
+        }
+        admin = self._login("boss")  # 登录也要按用户名查人：先登录，再打补丁
+        with patch.object(user_crud, "get_by_username", return_value=None), patch.object(
+            user_crud, "get_by_email", return_value=None
+        ):
+            for field, payload in payloads.items():
+                for route in ("register", "admin"):
+                    with self.subTest(field=field, route=route):
+                        if route == "register":
+                            response = self._request("post", "/api/v1/auth/register", json=payload)
+                        else:
+                            response = self._admin_create(payload, headers=admin)
+                        self.assertEqual(response.status_code, 400, response.text)
+                        self.assertEqual(response.json()["detail"], self.RACE_DUPLICATE_DETAIL)
+        self.assertIsNone(self._account("racer2"))
+
+    def test_registration_notifies_each_active_admin_once_until_read(self):
+        boss = self._login("boss")
+        boss_id = self._my_id(boss)
+        staff_id = self._my_id(self.auth_headers)
+        # 别的测试也在注册：先把已有的提醒标成已读
+        for headers in (boss, self.auth_headers):
+            self.assertEqual(self._request("put", "/api/v1/notifications/read-all", headers=headers).status_code, 200)
+        session = SessionLocal()
+        try:
+            dormant = User(
+                username="dormantadmin",
+                email="dormantadmin@example.com",
+                hashed_password=get_password_hash("secret"),
+                role="admin",
+                is_active=False,
+            )
+            session.add(dormant)
+            session.commit()
+            dormant_id = dormant.id
+        finally:
+            session.close()
+
+        flood = [self._register(f"floodreg{i}").json()["id"] for i in range(3)]
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual(len(rows), 1, rows)
+        notification_id, reference_id, title, message = rows[0]
+        self.assertEqual(reference_id, flood[0])
+        self.assertEqual(title, "有新的注册申请待审批")
+        self.assertEqual(message, "有用户提交了注册申请，请到「设置 → 用户管理」审批。")
+        # 铃铛里看得到（未读、未过期）
+        unread = self._request("get", "/api/v1/notifications/?unread_only=true", headers=boss).json()
+        self.assertIn(notification_id, [item["id"] for item in unread])
+        self.assertEqual(self._approval_notifications(staff_id, unread_only=False), [])
+        self.assertEqual(self._approval_notifications(dormant_id, unread_only=False), [])
+
+        # 读过之后，下一次注册再提醒一次
+        response = self._request("put", f"/api/v1/notifications/{notification_id}/read", headers=boss)
+        self.assertEqual(response.status_code, 200, response.text)
+        later = self._register("floodreg3").json()["id"]
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual([row[1] for row in rows], [later])
+
+    def test_registration_succeeds_when_notifying_admins_fails(self):
+        from app.crud.notification import notification as notification_crud
+
+        boss = self._login("boss")
+        self.assertEqual(self._request("put", "/api/v1/notifications/read-all", headers=boss).status_code, 200)
+        with patch.object(
+            notification_crud, "create_with_expiry", side_effect=RuntimeError("通知表不可用")
+        ) as failing, self.assertLogs("app.services.account_service", level="ERROR"):
+            response = self._register("notifyfails")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(failing.called)
+        self.assertFalse(response.json()["is_active"])
+        self.assertEqual(self._account("notifyfails"), ("staff", False))
+
+    def test_service_session_stays_usable_after_a_rollback(self):
+        """建号撞上唯一约束、发提醒出错都会回滚：同一个会话之后要照常能查、能建号。
+
+        接口测试测不出这一点（每个请求都是新会话），所以直接拿一个会话连着调服务函数。
+        """
+        from fastapi import HTTPException
+        from app.crud.notification import notification as notification_crud
+        from app.crud.user import user as user_crud
+        from app.schemas.user import UserRegister
+        from app.services.account_service import create_account, notify_admins_of_registration
+
+        boss = self._login("boss")
+        self.assertEqual(self._request("put", "/api/v1/notifications/read-all", headers=boss).status_code, 200)
+
+        def account(username: str) -> UserRegister:
+            return UserRegister(username=username, email=f"{username}@example.com", password="longenough1")
+
+        db = SessionLocal()
+        try:
+            first = create_account(db, account("samesession1"), role="staff", is_active=False)
+            # 绕过查重，让第二次建号在提交时撞上唯一约束
+            with patch.object(user_crud, "get_by_username", return_value=None), patch.object(
+                user_crud, "get_by_email", return_value=None
+            ):
+                with self.assertRaises(HTTPException) as caught:
+                    create_account(db, account("samesession1"), role="staff", is_active=False)
+            self.assertEqual((caught.exception.status_code, caught.exception.detail), (400, self.RACE_DUPLICATE_DETAIL))
+            self.assertEqual(db.query(User).filter(User.username == "samesession1").count(), 1)
+            second = create_account(db, account("samesession2"), role="staff", is_active=False)
+            self.assertGreater(second.id, first.id)
+
+            with patch.object(
+                notification_crud, "create_with_expiry", side_effect=RuntimeError("通知表不可用")
+            ) as failing, self.assertLogs("app.services.account_service", level="ERROR"):
+                notify_admins_of_registration(db, second.id)
+            self.assertTrue(failing.called)
+            self.assertEqual(db.query(User).filter(User.id == second.id).count(), 1)
+            third = create_account(db, account("samesession3"), role="staff", is_active=False)
+            self.assertGreater(third.id, second.id)
+        finally:
+            db.close()
+        self.assertEqual(self._account("samesession3"), ("staff", False))
+
+    def test_expired_reminder_does_not_block_a_new_one(self):
+        """过期的提醒铃铛里已经看不到，不能拿它挡住新的提醒：再注册要新建一条，铃铛里只列新的。"""
+        from datetime import timedelta, timezone
+        from app.models.notification import Notification
+
+        boss = self._login("boss")
+        boss_id = self._my_id(boss)
+        self.assertEqual(self._request("put", "/api/v1/notifications/read-all", headers=boss).status_code, 200)
+
+        first = self._register("expiredreg1").json()["id"]
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual([row[1] for row in rows], [first])
+        first_notice = rows[0][0]
+        # 过期的行 read-all 也碰不到（只标未过期的）：测试结束后标成已读，不留给别的测试
+        self.addCleanup(self._mark_notification_read, first_notice)
+        session = SessionLocal()
+        try:
+            session.query(Notification).filter(Notification.id == first_notice).update(
+                {"expire_at": datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)}
+            )
+            session.commit()
+        finally:
+            session.close()
+
+        second = self._register("expiredreg2").json()["id"]
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual([row[1] for row in rows], [first, second])
+        unread = self._request("get", "/api/v1/notifications/?unread_only=true", headers=boss).json()
+        self.assertEqual([item["id"] for item in unread], [rows[1][0]])
+
+    def test_rejected_account_ids_are_never_reused(self):
+        """SQLite 默认把删掉的最大 id 再分给下一行：被拒绝账号的旧令牌（认 id，24 小时有效）
+        会变成下一个注册者的。users 表要带 AUTOINCREMENT，删过的 id 不再分配。"""
+        from sqlalchemy import func
+        from app.core.security import create_user_token
+
+        first_id = self._register("idreusex").json()["id"]
+        session = SessionLocal()
+        try:
+            self.assertEqual(session.query(func.max(User.id)).scalar(), first_id)
+        finally:
+            session.close()
+        stale_token = {"Authorization": f"Bearer {create_user_token(first_id)}"}
+        self.assertEqual(self._reject(first_id).status_code, 204)
+
+        second_id = self._register("idreusey").json()["id"]
+        self.assertGreater(second_id, first_id)
+        self._approve_ok(second_id)
+        response = self._request("get", "/api/v1/users/me", headers=stale_token)
+        self.assertEqual(response.status_code, 401, response.text)
+
+    def test_startup_warns_when_an_old_sqlite_users_table_lacks_autoincrement(self):
+        """sqlite_autoincrement 只在建表时生效：已有的 SQLite 开发库会一直复用被删掉的 id。
+        启动时看 users 表的建表语句，缺 AUTOINCREMENT 就记一条警告；新建的库不报；不是 SQLite 连都不连。"""
+        from types import SimpleNamespace
+        from sqlalchemy import create_engine, text
+        from app.core.database import warn_if_sqlite_users_table_lacks_autoincrement
+
+        old = create_engine("sqlite://")
+        self.addCleanup(old.dispose)
+        with old.begin() as conn:
+            conn.execute(text("CREATE TABLE users (id INTEGER NOT NULL PRIMARY KEY, username VARCHAR(50))"))
+        with self.assertLogs("app.core.database", level="WARNING") as logged:
+            self.assertTrue(warn_if_sqlite_users_table_lacks_autoincrement(old))
+        self.assertEqual(len(logged.records), 1, logged.output)
+        self.assertIn("AUTOINCREMENT", logged.output[0])
+        self.assertIn("seed_data.py", logged.output[0])
+
+        fresh = create_engine("sqlite://")
+        self.addCleanup(fresh.dispose)
+        Base.metadata.create_all(bind=fresh)
+        with self.assertNoLogs("app.core.database", level="WARNING"):
+            self.assertFalse(warn_if_sqlite_users_table_lacks_autoincrement(fresh))
+        # 还没建 users 表的库也不报：create_all 建出来的表自带 AUTOINCREMENT
+        empty = create_engine("sqlite://")
+        self.addCleanup(empty.dispose)
+        with self.assertNoLogs("app.core.database", level="WARNING"):
+            self.assertFalse(warn_if_sqlite_users_table_lacks_autoincrement(empty))
+
+        # MySQL 本来就不复用 id：不是 SQLite 就直接返回，连都不连（这个地址上没有服务在听）
+        try:
+            mysql = create_engine("mysql+pymysql://u:p@127.0.0.1:9/x")
+        except ModuleNotFoundError:  # 没装 pymysql：用桩子只测"按方言名判断"
+            mysql = SimpleNamespace(dialect=SimpleNamespace(name="mysql"), connect=None, begin=None)
+        else:
+            self.addCleanup(mysql.dispose)
+        refuse = AssertionError("不该连接 MySQL")
+        with patch.object(mysql, "connect", side_effect=refuse), patch.object(
+            mysql, "begin", side_effect=refuse
+        ), self.assertNoLogs("app.core.database", level="WARNING"):
+            self.assertFalse(warn_if_sqlite_users_table_lacks_autoincrement(mysql))
+
+    def test_reject_refuses_accounts_that_are_referenced(self):
+        """SQLite 不开外键检查：被业务表引用的账号要在删之前查出来，回 409，两边的记录都原样保留。"""
+        from app.models.activity_log import ActivityLog
+        from app.models.notification import Notification
+
+        boss_id = self._my_id(self._login("boss"))
+        cases = {
+            "操作日志": lambda uid: ActivityLog(activity_type="inventory", action="入库", item_name="x", user_id=uid),
+            "发出的通知": lambda uid: Notification(
+                user_id=boss_id, sender_id=uid, title="t", message="m", notification_type="message"
+            ),
+        }
+        for index, (case, make_row) in enumerate(cases.items()):
+            with self.subTest(case=case):
+                username = f"referenced{index}"
+                user_id = self._register(username).json()["id"]
+                session = SessionLocal()
+                try:
+                    row = make_row(user_id)
+                    session.add(row)
+                    session.commit()
+                    row_id, model = row.id, type(row)
+                finally:
+                    session.close()
+
+                response = self._reject(user_id)
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(response.json()["detail"], "该账号已有业务记录，不能删除")
+                self.assertEqual(self._account(username), ("staff", False))
+                session = SessionLocal()
+                try:
+                    self.assertIsNotNone(session.get(model, row_id))
+                finally:
+                    session.close()
+
+    def test_reject_refuses_accounts_that_are_not_pending_registrations(self):
+        """公开注册只建 staff，头像只有登录后才能上传：角色不是 staff、或有头像的停用账号
+        都不是注册申请（是手工停用的老账号），不能删。"""
+        session = SessionLocal()
+        try:
+            manager = User(
+                username="disabledmgr",
+                email="disabledmgr@example.com",
+                hashed_password=get_password_hash("secret"),
+                role="manager",
+                is_active=False,
+            )
+            session.add(manager)
+            session.commit()
+            manager_id = manager.id
+        finally:
+            session.close()
+        response = self._reject(manager_id)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["detail"], "该账号不是待审批的注册申请（角色不是员工），不能删除")
+        self.assertEqual(self._account("disabledmgr"), ("manager", False))
+
+        user_id = self._register("hasavatar").json()["id"]
+        session = SessionLocal()
+        try:
+            session.query(User).filter(User.id == user_id).update({"avatar_url": f"/static/avatars/{user_id}_0badf00d.jpg"})
+            session.commit()
+        finally:
+            session.close()
+        response = self._reject(user_id)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["detail"], "该账号曾登录使用过，不是待审批的注册申请，不能删除")
+        self.assertEqual(self._account("hasavatar"), ("staff", False))
+
+    def test_approving_an_account_deleted_meanwhile_is_404_not_500(self):
+        """读到行之后、提交之前被另一个请求删掉（SQLite 上 with_for_update 不加锁）：
+        UPDATE 匹配 0 行，SQLAlchemy 抛 StaleDataError，要回 404 而不是 500。"""
+        from app.api.v1 import users as users_module
+
+        user_id = self._register("vanishes").json()["id"]
+        original = users_module._lock_user
+
+        def lock_then_lose_the_row(db, requested_id):
+            user = original(db, requested_id)
+            other = SessionLocal()
+            try:
+                other.query(User).filter(User.id == requested_id).delete()
+                other.commit()
+            finally:
+                other.close()
+            return user
+
+        with patch.object(users_module, "_lock_user", side_effect=lock_then_lose_the_row):
+            response = self._approve(user_id)
+        self.assertEqual(response.status_code, 404, response.text)
+        self.assertEqual(response.json()["detail"], "用户不存在")
+        self.assertIsNone(self._account("vanishes"))
+
+    def test_rejecting_an_account_approved_meanwhile_is_409_and_keeps_it(self):
+        """读到行之后、删除之前被另一个请求审批通过（SQLite 上 with_for_update 不加锁）：
+        不能把一个刚启用的账号删掉。只删此刻仍是待审批注册申请的行，匹配 0 行就回 409，
+        账号和它自己的通知原样保留。"""
+        from app.api.v1 import users as users_module
+        from app.models.notification import Notification
+
+        user_id = self._register("approvedmeanwhile").json()["id"]
+        session = SessionLocal()
+        try:
+            session.add(Notification(user_id=user_id, title="t", message="m", notification_type="system"))
+            session.commit()
+        finally:
+            session.close()
+        original = users_module._lock_user
+
+        def lock_then_approve_elsewhere(db, requested_id):
+            user = original(db, requested_id)
+            other = SessionLocal()
+            try:
+                other.query(User).filter(User.id == requested_id).update({"is_active": True})
+                other.commit()
+            finally:
+                other.close()
+            return user
+
+        with patch.object(users_module, "_lock_user", side_effect=lock_then_approve_elsewhere):
+            response = self._reject(user_id)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["detail"], "只能拒绝待审批的账号")
+        self.assertEqual(self._account("approvedmeanwhile"), ("staff", True))
+        session = SessionLocal()
+        try:
+            self.assertEqual(session.query(Notification).filter(Notification.user_id == user_id).count(), 1)
+        finally:
+            session.close()
+        self.assertEqual(self._password_login("approvedmeanwhile").status_code, 200)
+
+    def test_user_list_paging_parameters_are_bounded(self):
+        """limit=-1 在 MySQL 上是语法错误（500），limit 太大会把整张表倒出来：越界的分页参数回 422。"""
+        admin = self._login("boss")
+        for query in ("limit=-1", "limit=0", "limit=1001", "skip=-1"):
+            with self.subTest(query=query):
+                response = self._request("get", f"/api/v1/users/?{query}", headers=admin)
+                self.assertEqual(response.status_code, 422, response.text)
+        response = self._request("get", "/api/v1/users/?skip=0&limit=1000", headers=admin)
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_rows_with_null_is_active_are_treated_as_pending(self):
+        """直接用 SQL 插的行 is_active、is_superuser、role 可能是 NULL（列默认值都在 Python 侧）：
+        两个筛选都看不到它，不筛选的列表还会 500（UserInDB.is_active 是严格的 bool，role 是严格的 str）。
+        按待审批的 staff 处理。"""
+        from sqlalchemy import text
+
+        session = SessionLocal()
+        try:
+            session.execute(
+                text("INSERT INTO users (username, email, hashed_password, role) VALUES (:u, :e, :h, 'staff')"),
+                {"u": "nullactive", "e": "nullactive@example.com", "h": get_password_hash("longenough1")},
+            )
+            # role 也是 NULL 的行
+            session.execute(
+                text("INSERT INTO users (username, email, hashed_password) VALUES (:u, :e, :h)"),
+                {"u": "nullrole", "e": "nullrole@example.com", "h": get_password_hash("longenough1")},
+            )
+            session.commit()
+            user_id = session.execute(text("SELECT id FROM users WHERE username = 'nullactive'")).scalar_one()
+            null_role_id = session.execute(text("SELECT id FROM users WHERE username = 'nullrole'")).scalar_one()
+        finally:
+            session.close()
+        self.assertEqual(self._account("nullactive"), ("staff", None))
+        self.assertEqual(self._account("nullrole"), (None, None))
+
+        pending = {row["id"]: row for row in self._list_users("&is_active=false")}
+        self.assertIn(user_id, pending)
+        self.assertEqual((pending[user_id]["is_active"], pending[user_id]["is_superuser"]), (False, False))
+        self.assertEqual((pending[null_role_id]["role"], pending[null_role_id]["is_active"]), ("staff", False))
+        everyone = {row["id"]: row for row in self._list_users()}
+        self.assertIn(user_id, everyone)
+        self.assertIs(everyone[user_id]["is_active"], False)
+        self.assertEqual(everyone[null_role_id]["role"], "staff")
+        active_ids = [row["id"] for row in self._list_users("&is_active=true")]
+        self.assertNotIn(user_id, active_ids)
+        self.assertNotIn(null_role_id, active_ids)
+
+        response = self._password_login("nullactive")
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["detail"], self.PENDING_LOGIN_DETAIL)
+
+        approved = self._approve(user_id)
+        self.assertEqual(approved.status_code, 200, approved.text)
+        self.assertEqual((approved.json()["is_active"], approved.json()["is_superuser"]), (True, False))
+        self.assertEqual(self._password_login("nullactive").status_code, 200)
+        self.assertEqual(self._account("nullactive"), ("staff", True))
+
+        # role 为 NULL 的行：审批要补成 staff 并存下去，不能先提交了 is_active=True 再在返回时 500
+        approved = self._approve(null_role_id)
+        self.assertEqual(approved.status_code, 200, approved.text)
+        self.assertEqual((approved.json()["role"], approved.json()["is_active"]), ("staff", True))
+        self.assertEqual(self._account("nullrole"), ("staff", True))
+        login = self._password_login("nullrole")
+        self.assertEqual(login.status_code, 200, login.text)
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        me = self._request("get", "/api/v1/users/me", headers=headers)
+        self.assertEqual(me.status_code, 200, me.text)
+        self.assertEqual(me.json()["role"], "staff")
+        # 启用之后 role 又被改回 NULL（直接改库）：当前用户信息也按 staff 返回，而不是 500
+        session = SessionLocal()
+        try:
+            session.execute(text("UPDATE users SET role = NULL WHERE id = :id"), {"id": null_role_id})
+            session.commit()
+        finally:
+            session.close()
+        me = self._request("get", "/api/v1/users/me", headers=headers)
+        self.assertEqual(me.status_code, 200, me.text)
+        self.assertEqual(me.json()["role"], "staff")
+        session = SessionLocal()
+        try:
+            session.execute(text("UPDATE users SET role = 'staff' WHERE id = :id"), {"id": null_role_id})
+            session.commit()
+        finally:
+            session.close()
+
+    def test_approving_marks_the_registration_reminder_read(self):
+        """管理员在用户管理页审批完不点铃铛，提醒就一直未读，还会挡住下一次注册的提醒（每人最多一条未读）：
+        审批之后把这个账号的提醒标成已读。还有别的账号在等审批时要再提醒一次（指向其中一个），
+        不然铃铛归零、剩下的申请就没人想起来；都处理完了铃铛才真的归零。标已读出错也不影响审批。"""
+        from sqlalchemy.orm import Query
+
+        boss = self._login("boss")
+        boss_id = self._my_id(boss)
+        self.assertEqual(self._request("put", "/api/v1/notifications/read-all", headers=boss).status_code, 200)
+
+        # 共享的测试库里别的测试也留着待审批账号；这里自己再留一个，保证"还有人在等审批"
+        waiting = self._register("remindapprove0").json()["id"]
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual([row[1] for row in rows], [waiting])
+        self._mark_notification_read(rows[0][0])
+
+        first = self._register("remindapprove1").json()["id"]
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual([row[1] for row in rows], [first])
+        first_notice = rows[0][0]
+
+        self._approve_ok(first)
+        self.assertTrue(self._notification_is_read(first_notice))
+        # 还有账号在等审批：补一条新提醒（指向某个还在等的账号），仍然只有一条未读
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual(len(rows), 1, rows)
+        self.assertNotEqual(rows[0][0], first_notice)
+        self.assertNotEqual(rows[0][1], first)
+        self.assertIn(rows[0][1], self._pending_looking_ids())
+        self._mark_notification_read(rows[0][0])
+
+        second = self._register("remindapprove2").json()["id"]
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual([(row[1], row[0] != first_notice) for row in rows], [(second, True)])
+
+        with patch.object(Query, "update", side_effect=RuntimeError("通知表不可用")), self.assertLogs(
+            "app.services.account_service", level="ERROR"
+        ):
+            self._approve_ok(second)
+        self.assertEqual(self._account("remindapprove2"), ("staff", True))
+
+    def test_rejecting_marks_the_registration_reminder_read(self):
+        boss = self._login("boss")
+        boss_id = self._my_id(boss)
+        self.assertEqual(self._request("put", "/api/v1/notifications/read-all", headers=boss).status_code, 200)
+
+        waiting = self._register("remindreject0").json()["id"]
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual([row[1] for row in rows], [waiting])
+        self._mark_notification_read(rows[0][0])
+
+        user_id = self._register("remindreject").json()["id"]
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual([row[1] for row in rows], [user_id])
+        notice = rows[0][0]
+
+        self.assertEqual(self._reject(user_id).status_code, 204)
+        self.assertTrue(self._notification_is_read(notice))
+        # 还有账号在等审批：补一条新提醒，仍然只有一条未读
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual(len(rows), 1, rows)
+        self.assertNotEqual(rows[0][0], notice)
+        self.assertNotEqual(rows[0][1], user_id)
+        self.assertIn(rows[0][1], self._pending_looking_ids())
+        self._mark_notification_read(rows[0][0])
+
+        later = self._register("remindreject2").json()["id"]
+        rows = self._approval_notifications(boss_id, unread_only=True)
+        self.assertEqual([(row[1], row[0] != notice) for row in rows], [(later, True)])
+
+    def test_handling_one_of_two_pending_accounts_keeps_reminding_about_the_other(self):
+        """提醒按人去重：C、D 先后注册只有一条提醒（指向 C）。审批完 C 把它标成已读，铃铛就归零了，
+        D 却还在等审批：要再提醒一次、指向 D；D 也处理完才真的归零。
+        走完整的接口流程，但用独立的内存库：共享的测试库里别的测试留着待审批账号。"""
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+        from sqlalchemy.pool import StaticPool
+        from app.core.database import get_db
+        from app.models.notification import Notification
+
+        # 接口在线程池里跑、每个请求一个会话：所有会话共用这一个内存库连接
+        memory_engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+        self.addCleanup(memory_engine.dispose)
+        Base.metadata.create_all(bind=memory_engine)
+
+        def memory_db():
+            db = Session(memory_engine)
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = memory_db
+        self.addCleanup(app.dependency_overrides.pop, get_db, None)
+        with Session(memory_engine) as db:
+            db.add(
+                User(
+                    username="boss",
+                    email="boss@example.com",
+                    hashed_password=get_password_hash("secret"),
+                    role="admin",
+                    is_active=True,
+                )
+            )
+            db.commit()
+
+        def unread_references() -> list:
+            with Session(memory_engine) as db:
+                rows = (
+                    db.query(Notification.reference_id)
+                    .filter(
+                        Notification.notification_type == "approval",
+                        Notification.reference_type == "user",
+                        Notification.is_read.is_(False),
+                    )
+                    .order_by(Notification.id)
+                )
+                return [row.reference_id for row in rows]
+
+        boss = self._login("boss")
+        first = self._register("twopending1").json()["id"]
+        second = self._register("twopending2").json()["id"]
+        self.assertEqual(unread_references(), [first])
+        self.assertEqual(self._approve(first, headers=boss).status_code, 200)
+        self.assertEqual(unread_references(), [second])
+        self.assertEqual(self._approve(second, headers=boss).status_code, 200)
+        self.assertEqual(unread_references(), [])
+
+    def test_handling_the_last_pending_account_marks_stale_reminders_read(self):
+        """修复前审批不会标已读，老提醒可能指向早就处理掉的账号：没有待审批账号了就一起标成已读。
+        还有账号在等审批时不能清：老提醒留着，另外补一条指向它的新提醒。手工停用的 manager 不算待审批，
+        不能挡住这次清理。用独立的内存库：共享的测试库里别的测试留着待审批账号。"""
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+        from app.models.notification import Notification
+        from app.services.account_service import mark_registration_notices_handled
+
+        memory_engine = create_engine("sqlite://")
+        Base.metadata.create_all(bind=memory_engine)
+        try:
+            with Session(memory_engine) as db:
+                admin = User(username="a", email="a@example.com", hashed_password="x", role="admin", is_active=True)
+                pending = User(username="p", email="p@example.com", hashed_password="x", role="staff", is_active=False)
+                legacy = User(username="l", email="l@example.com", hashed_password="x", role="staff", is_active=False)
+                disabled_manager = User(
+                    username="m", email="m@example.com", hashed_password="x", role="manager", is_active=False
+                )
+                db.add_all([admin, pending, legacy, disabled_manager])
+                db.commit()
+                # 直接用 SQL 插的行 is_active 可能是 NULL：也算待审批。ORM 插入时 None 会被列默认值顶掉，
+                # 所以要用 UPDATE 语句把它改成 NULL
+                db.query(User).filter(User.id == legacy.id).update({"is_active": None})
+                db.commit()
+                self.assertIsNone(db.get(User, legacy.id).is_active)
+
+                def notice(**fields) -> Notification:
+                    fields = {"notification_type": "approval", "reference_type": "user", **fields}
+                    row = Notification(user_id=admin.id, title="t", message="m", **fields)
+                    db.add(row)
+                    return row
+
+                stale = notice(reference_id=987654)
+                current = notice(reference_id=pending.id)
+                unrelated = notice(reference_id=pending.id, notification_type="system")
+                db.commit()
+
+                def read_flags():
+                    db.expire_all()
+                    return (bool(stale.is_read), bool(current.is_read), bool(unrelated.is_read))
+
+                def notices_about(reference_id: int) -> list:
+                    db.expire_all()
+                    rows = db.query(Notification).filter(
+                        Notification.user_id == admin.id,
+                        Notification.notification_type == "approval",
+                        Notification.reference_type == "user",
+                        Notification.reference_id == reference_id,
+                    )
+                    return [(row.id, bool(row.is_read)) for row in rows.order_by(Notification.id)]
+
+                pending.is_active = True
+                db.commit()
+                mark_registration_notices_handled(db, pending.id)
+                # legacy 还在等审批：老提醒留着、这次的标已读，另外补一条指向 legacy 的新提醒
+                self.assertEqual(read_flags(), (False, True, False))
+                fresh = notices_about(legacy.id)
+                self.assertEqual([is_read for _, is_read in fresh], [False])
+
+                legacy.is_active = True
+                db.commit()
+                mark_registration_notices_handled(db, legacy.id)
+                # 没有待审批账号了（停用的 manager 不算）：所有注册审批提醒一起标成已读，system 通知不动
+                self.assertEqual(read_flags(), (True, True, False))
+                self.assertEqual(notices_about(legacy.id), [(fresh[0][0], True)])
+                row = db.query(User.role, User.is_active).filter(User.id == disabled_manager.id).one()
+                self.assertEqual(tuple(row), ("manager", False))
+        finally:
+            memory_engine.dispose()
+
+    def test_ensure_admin_creates_or_promotes_the_first_admin(self):
+        """新库里没有启用的管理员就没人能审批：scripts/create_admin.py 靠 ensure_admin 建第一个管理员。"""
+        from app.core.security import verify_password
+        from app.services.account_service import ensure_admin
+
+        db = SessionLocal()
+        try:
+            created = ensure_admin(db, "firstadmin", "firstadmin@example.com", "longenough1")
+            self.assertEqual((created.role, created.is_active, created.is_superuser), ("admin", True, True))
+            original_hash = created.hashed_password
+            # 再跑一次：原样保留，密码不动
+            again = ensure_admin(db, "firstadmin", "firstadmin@example.com", "otherpassword2")
+            self.assertEqual((again.id, again.hashed_password), (created.id, original_hash))
+            self.assertEqual(db.query(User).filter(User.username == "firstadmin").count(), 1)
+            reset = ensure_admin(db, "firstadmin", "firstadmin@example.com", "otherpassword2", reset_password=True)
+            self.assertTrue(verify_password("otherpassword2", reset.hashed_password))
+        finally:
+            db.close()
+        self.assertEqual(self._password_login("firstadmin", "otherpassword2").status_code, 200)
+
+        # 已有的待审批 staff：提成管理员并启用
+        pending_id = self._register("promoteme").json()["id"]
+        db = SessionLocal()
+        try:
+            promoted = ensure_admin(db, "promoteme", "promoteme@example.com", "longenough1")
+            self.assertEqual((promoted.id, promoted.role, promoted.is_active), (pending_id, "admin", True))
+        finally:
+            db.close()
+        login = self._password_login("promoteme")
+        self.assertEqual(login.status_code, 200, login.text)
+        me = self._request("get", "/api/v1/users/me", headers={"Authorization": f"Bearer {login.json()['access_token']}"})
+        self.assertEqual(me.json()["role"], "admin")
+
+        # 输入不合格：ValueError，而且错误信息里不带密码
+        bad_inputs = {
+            "用户名太短": ("ab", "ab@example.com", "longenough1"),
+            "用户名含零宽字符": ("bo​ss", "badadmin@example.com", "longenough1"),
+            "邮箱格式错误": ("badadmin", "not-an-email", "longenough1"),
+            "密码太短": ("badadmin", "badadmin@example.com", "short"),
+            "邮箱已被别的账号占用": ("badadmin", "boss@example.com", "longenough1"),
+        }
+        db = SessionLocal()
+        try:
+            for case, (username, email, password) in bad_inputs.items():
+                with self.subTest(case=case):
+                    with self.assertRaises(ValueError) as caught:
+                        ensure_admin(db, username, email, password)
+                    self.assertNotIn(password, str(caught.exception))
+        finally:
+            db.close()
+        self.assertIsNone(self._account("badadmin"))
+        self.assertIsNone(self._account("ab"))
 
     def test_products_endpoint(self):
         response = self._request("get", "/api/v1/products", headers=self.auth_headers)
@@ -862,15 +1948,20 @@ class APITestCase(unittest.TestCase):
     def test_profile_email_change_is_checked_like_registration(self):
         headers = self._register_and_login("mailchanger")
         bad_emails = {
-            "格式错误": "not-an-email",
-            "保留域名": "someone@foo.local",
+            "格式错误": ("not-an-email", True),
+            "保留域名": ("someone@foo.local", True),
             # 每一段都合法、但总长超过 users.email 的 100 列宽：MySQL 严格模式下会变成 500
-            "超过 100 个字符": "a" * 60 + "@" + "b" * 40 + ".example.com",
+            # （这一条在 pydantic 的 max_length 就被挡下，报错是 pydantic 的通用英文，不归 normalize_email 管）
+            "超过 100 个字符": ("a" * 60 + "@" + "b" * 40 + ".example.com", False),
         }
-        for case, email in bad_emails.items():
+        for case, (email, chinese_reason) in bad_emails.items():
             with self.subTest(case=case):
                 response = self._request("put", "/api/v1/users/me", json={"email": email}, headers=headers)
                 self.assertEqual(response.status_code, 422, response.text)
+                if chinese_reason:
+                    # 原因要是中文：前端会把 422 的 detail 原样显示（EmailStr 的报错是英文句子）
+                    self.assertIn("邮箱", response.json()["detail"])
+                    self.assertNotIn("valid email", response.text)
 
         response = self._request(
             "put", "/api/v1/users/me", json={"email": "Mail.Changer@Example.COM"}, headers=headers
@@ -3161,7 +4252,7 @@ class APITestCase(unittest.TestCase):
                 kwargs = {"json": {"query": "库存"}} if path.endswith("/generate") and "insights" not in path else {}
                 response = self._request(method, path, headers=headers, **kwargs)
                 self.assertEqual(response.status_code, 400, response.text)
-                self.assertEqual(response.json()["detail"], "Inactive user")
+                self.assertEqual(response.json()["detail"], "账号已被停用，请联系管理员")
 
     def test_product_image_routes_do_not_run_database_work_on_the_event_loop(self):
         """上传/删除产品图片要查库、写文件、提交：写成 async def 就都在事件循环上跑。"""

@@ -19,6 +19,10 @@ class User(Base):
     """
 
     __tablename__ = "users"
+    # SQLite 默认把删掉的最大 id 再分给下一行：被拒绝（删除）账号的登录令牌认的是 id、24 小时内有效，
+    # 下一个注册者拿到同一个 id 就能被那张旧令牌登录。AUTOINCREMENT 让删过的 id 不再分配。
+    # MySQL 本来就不复用 id，这个参数对它没有影响。只在建表时生效：已有的 SQLite 开发库要删掉重建才带上
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String(50), unique=True, index=True, nullable=False)

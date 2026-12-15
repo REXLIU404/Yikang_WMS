@@ -183,6 +183,24 @@ http://localhost:8003/static/avatars/4_8fc3f8b8.jpg
 - ✅ 侧边栏展开/收起
 - ✅ 刷新后设置保持
 
+### 6. 用户管理 Tab（仅 admin）
+
+只有 admin 能看到这个 Tab；地址栏带 `?tab=users` 直接打开（注册提醒里的"去审批"就是这样跳过来的）。
+后端接口：`GET /api/v1/users/?is_active=false`（待审批列表）、`POST /api/v1/users/`（管理员建号）、
+`POST /api/v1/users/{id}/approve`（可带 `role`）、`POST /api/v1/users/{id}/reject`。
+
+#### 测试步骤
+1. 退出登录，在登录页注册一个新账号 → 提示等待审批，用它登录返回 400
+2. 用 admin 登录：铃铛里有一条"有新的注册申请待审批"，点"去审批"进入用户管理 Tab
+3. 待审批列表里看到这个账号；点"通过"（可顺便选角色），或点"拒绝"
+4. 在 Tab 里用"新建账号"直接建一个账号，然后用它登录
+
+#### 预期结果
+- ✅ 通过后该账号能登录，角色为选中的角色；提醒自动变成已读
+- ✅ 拒绝后账号被删除，同一个用户名、邮箱可以重新注册
+- ✅ 已启用、角色不是员工、有头像或已有业务记录的账号不能拒绝（409，账号原样保留）
+- ✅ 管理员新建的账号直接启用；非 admin 访问这些接口返回 403
+
 ---
 
 ## 🔑 Token 获取说明
@@ -255,6 +273,10 @@ localStorage.getItem('access_token')
 - `POST /api/v1/users/me/change-password` - 修改密码
 - `GET /api/v1/warehouse/config` - 获取仓库配置
 - `PUT /api/v1/warehouse/config` - 更新仓库配置
+- `GET /api/v1/users/?is_active=false` - 待审批账号列表（仅 admin）
+- `POST /api/v1/users/` - 管理员建号（仅 admin）
+- `POST /api/v1/users/{id}/approve` - 审批通过（仅 admin）
+- `POST /api/v1/users/{id}/reject` - 拒绝并删除待审批账号（仅 admin）
 
 ### 待实现的API
 - `GET /api/v1/users/me/notification-settings` - 获取通知设置

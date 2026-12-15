@@ -3,12 +3,16 @@
 
 该模块定义了用户管理相关的 API 路由。
 主要功能：
-1. 获取用户列表
+1. 账号管理（仅管理员）：
+   - GET  /users/                    用户列表，按 id 升序；?is_active=false 即待审批列表
+   - POST /users/                    管理员建号（直接启用，可指定角色）
+   - POST /users/{user_id}/approve   审批通过注册申请（可顺便指定角色）
+   - POST /users/{user_id}/reject    拒绝注册申请（删除待审批账号）
+   待审批和停用共用 is_active=False：没有状态列（生产库只靠 create_all 建表，加不了列）
 2. 获取当前用户信息
-3. 获取和更新用户设置
-4. 更新用户个人资料
-5. 上传用户头像
-6. 修改密码
+3. 更新用户个人资料
+4. 上传用户头像
+5. 修改密码
 """
 
 from typing import Any, BinaryIO, Dict, List, Optional, cast
@@ -19,13 +23,17 @@ import threading
 import uuid
 from pathlib import Path
 from io import BytesIO
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, status, Response
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 from PIL import Image
 from app.core.database import get_db
 from app.crud.user import CRUDUser, user as _user_crud
 from app.schemas.user import (
     USERNAME_RULE,
+    AdminUserCreate,
+    UserApprove,
     UserInDB,
     UserPasswordUpdate,
     UserProfileUpdate,
@@ -38,7 +46,14 @@ from app.schemas.user import (
 from app.core.security import verify_password, get_password_hash
 # 依赖项导入
 from app.api.deps import get_current_active_user, require_admin
+from app.models.notification import Notification
 from app.models.user import User
+from app.services.account_service import (
+    create_account,
+    has_business_records,
+    mark_registration_notices_handled,
+    pending_registration_filters,
+)
 
 user_crud: CRUDUser = _user_crud
 logger = logging.getLogger(__name__)
@@ -194,26 +209,159 @@ def _remove_file(path: Optional[Path]) -> None:
 @router.get("/", response_model=List[UserInDB])
 def read_users(
     db: Session = Depends(get_db),
-    skip: int = 0,
-    limit: int = 100,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=1000),
+    is_active: Optional[bool] = None,
     _admin: User = Depends(require_admin),
 ) -> Any:
     """
-    获取用户列表（分页）
+    获取用户列表（分页，按 id 升序）
 
     需要管理员权限：该接口会返回所有用户的邮箱、手机号、角色等敏感信息，
     必须限制为 admin 才能访问。
-    
+
     Args:
         db: 数据库会话依赖
-        skip: 跳过的记录数
-        limit: 返回的记录数限制
-        
+        skip: 跳过的记录数（≥ 0）
+        limit: 返回的记录数限制（1–1000：负数在 MySQL 上是语法错误，太大会把整张表倒出来）
+        is_active: 只看启用（true）或未启用（false）的账号；false 就是待审批列表
+
     Returns:
         List[UserInDB]: 用户列表
     """
-    users = user_crud.get_multi(db, skip=skip, limit=limit)
-    return users
+    query = db.query(User)
+    if is_active is True:
+        query = query.filter(User.is_active.is_(True))
+    elif is_active is False:
+        # NULL 也算未启用：直接用 SQL 插的行没走 Python 侧的列默认值，不能让它在两个筛选里都看不见
+        query = query.filter(User.is_active.isnot(True))
+    # 分页要有固定顺序，否则翻页时可能重复或漏掉
+    return query.order_by(User.id).offset(skip).limit(limit).all()
+
+
+@router.post("/", response_model=UserInDB, status_code=status.HTTP_201_CREATED)
+def create_user(
+    *,
+    db: Session = Depends(get_db),
+    user_in: AdminUserCreate,
+    admin: User = Depends(require_admin),
+) -> Any:
+    """
+    管理员建号
+
+    校验规则和公开注册完全一样，可以指定角色（默认 staff）。建出来的账号直接启用、马上能登录；
+    请求体里的 is_active、is_superuser 会被忽略。用户名、邮箱或手机号已被使用时返回 400。
+    """
+    admin_id = admin.id
+    user = create_account(db, user_in, role=user_in.role, is_active=True)
+    logger.info("管理员 %s 创建了账号 %s（角色 %s）", admin_id, user.id, user.role)
+    return user
+
+
+def _lock_user(db: Session, user_id: int) -> User:
+    """取出账号并锁住这一行（MySQL 上锁到提交，SQLite 忽略）：同一个账号的审批和拒绝不会交错。"""
+    user = db.query(User).filter(User.id == user_id).with_for_update().first()
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
+    return user
+
+
+@router.post("/{user_id}/approve", response_model=UserInDB)
+def approve_user(
+    user_id: int,
+    approval: Optional[UserApprove] = None,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+) -> Any:
+    """
+    审批通过注册申请：启用账号，请求体里给了 role 就同时改角色（请求体可以省略）。
+
+    待审批和停用分不开（都是 is_active=False），所以这里也能重新启用手工停用的账号；
+    已经启用的账号返回 409。
+    """
+    admin_id = admin.id
+    user = _lock_user(db, user_id)
+    if user_crud.is_active(user):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该账号已经启用，不需要审批")
+    user.is_active = True  # type: ignore[assignment]
+    if user.role is None:
+        # 直接用 SQL 插的行 role 可能是 NULL（列默认值在 Python 侧）：按列默认值补成 staff 一起提交，
+        # 否则 is_active=True 提交了，下面按 UserInDB 生成返回时却因为 role 不是 str 而 500
+        user.role = "staff"  # type: ignore[assignment]
+    if approval is not None and approval.role is not None:
+        user.role = approval.role  # type: ignore[assignment]
+    try:
+        db.commit()
+    except StaleDataError as exc:
+        # 读到行之后、提交之前被别的请求（拒绝）删掉了：SQLite 上 with_for_update 不加锁，
+        # UPDATE 匹配 0 行。按"用户不存在"处理，而不是 500
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在") from exc
+    db.refresh(user)
+    # 先定下返回内容：标提醒已读会再提交一次（出错则回滚），user 对象随之过期
+    result = UserInDB.model_validate(user)
+    logger.info("管理员 %s 审批通过了账号 %s（角色 %s）", admin_id, user_id, result.role)
+    mark_registration_notices_handled(db, user_id)
+    return result
+
+
+@router.post("/{user_id}/reject", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+def reject_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+) -> Response:
+    """
+    拒绝注册申请：删除这个待审批账号，用户名和邮箱随即空出来，可以重新注册。
+
+    只删真正的注册申请，其余一律 409、账号原样保留：已经启用的账号；角色不是 staff 的
+    （公开注册只建 staff，管理员建的号都是启用的）；有头像的（头像只有登录后才能上传，
+    说明是手工停用的老账号）；被业务表引用的。引用要在删之前自己查：SQLite 从不开外键检查，
+    MySQL 的外键只是最后一道防线（撞上时同样回滚并返回 409）。
+
+    删除是条件式的（只删此刻仍满足上面条件的行）：SQLite 上 with_for_update 不加锁，读到行之后
+    这个账号可能已经被另一个请求审批通过，不能把一个刚启用的账号删掉。
+    """
+    admin_id = admin.id
+    user = _lock_user(db, user_id)
+    if user_crud.is_active(user):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="只能拒绝待审批的账号")
+    # role 为 NULL 的行（直接用 SQL 插的）按列默认值当作 staff，和用户列表、审批一致
+    if (user.role or "staff") != "staff":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="该账号不是待审批的注册申请（角色不是员工），不能删除"
+        )
+    if user.avatar_url:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="该账号曾登录使用过，不是待审批的注册申请，不能删除"
+        )
+    if has_business_records(db, user_id):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该账号已有业务记录，不能删除")
+    # 走到这里 avatar_url 一定是空的；防御性地算一下，上面的检查以后放宽时头像文件也不会留成孤儿
+    avatar_path = _owned_avatar_path(user_id, user.avatar_url)
+    try:
+        # 账号自己的通知跟着删（库里的外键本来就是 CASCADE）。不先删的话 ORM 会把它们的
+        # user_id 改成 NULL，撞上 NOT NULL，被误报成"已有业务记录"
+        db.query(Notification).filter(Notification.user_id == user_id).delete(synchronize_session=False)
+        # 只删此刻仍是待审批注册申请的行：匹配 0 行说明读到行之后被别的请求处理掉了（审批通过或删除）
+        deleted = (
+            db.query(User)
+            .filter(User.id == user_id, *pending_registration_filters())
+            .delete(synchronize_session=False)
+        )
+        if deleted == 0:
+            db.rollback()
+            if db.query(User.id).filter(User.id == user_id).first() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="只能拒绝待审批的账号")
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该账号已有业务记录，不能删除") from exc
+    _remove_file(avatar_path)
+    logger.info("管理员 %s 拒绝并删除了待审批账号 %s", admin_id, user_id)
+    mark_registration_notices_handled(db, user_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 @router.get("/me", response_model=UserInDB)
 def read_user_me(
@@ -269,10 +417,8 @@ def update_user_profile(
         try:
             new_email = normalize_email(profile_data.email)
         except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"邮箱格式不正确：{exc}",
-            ) from exc
+            # normalize_email 的报错已经是给人看的中文（格式不对 / 规范化后超长）
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
         existing_user = user_crud.get_by_email(db, email=new_email)
         if existing_user and existing_user.id != current_user.id:
             raise HTTPException(

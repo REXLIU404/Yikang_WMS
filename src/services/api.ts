@@ -294,13 +294,25 @@ export interface LoginResponse {
   token_type: string;
 }
 
+// 公开注册不能选角色：后端一律建成待审批的员工账号
 export interface RegisterRequest {
   username: string;
   email: string;
   password: string;
   phone?: string;
   full_name?: string;
-  role?: string;
+}
+
+export type UserRole = 'admin' | 'manager' | 'tester' | 'staff';
+
+// 管理员直接建账号：字段同注册，另加角色，建好就能登录
+export interface AdminCreateUserRequest {
+  username: string;
+  email: string;
+  password: string;
+  full_name?: string;
+  phone?: string;
+  role: UserRole;
 }
 
 export interface UserResponse {
@@ -439,15 +451,38 @@ function readableErrorDetail(body: string): string {
 /**
  * request() 遇到非 2xx 响应时抛的错：message 同以前（界面直接显示），另带 HTTP 状态码，
  * 调用方据此区分登录失效（401/403）和网络错误、后端重启时的 5xx，不用去解析 message。
+ * detail 是后端给的原因（不带 "Request failed (400): " 前缀），可以原样给用户看；没有时为空串。
  */
 export class ApiRequestError extends Error {
   readonly status: number;
+  readonly detail: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, detail = '') {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
+    this.detail = detail;
   }
+}
+
+// 网关的 HTML 错误页、认不出结构的原始 JSON 不能当原因给用户看：当作没有 detail，让页面用自己的兜底提示
+function displayableDetail(detail: string): string {
+  const text = detail.trim();
+  return /^[<{[]/.test(text) ? '' : text;
+}
+
+/**
+ * 把请求错误变成能直接给用户看的一句话。
+ * 只有 400/403/409/422 的 detail 是后端写给人看的业务原因（如"用户名已被使用"、"需要管理员权限"）；
+ * 401 统一提示登录过期；其余状态（404 多半是英文的 "Order not found"、5xx "Internal Server Error"）
+ * 和网络错误的文字都是英文或内部信息，用页面自己的兜底提示。
+ */
+export function userFacingError(err: unknown, fallback: string): string {
+  if (err instanceof ApiRequestError) {
+    if (err.status === 401) return '登录已过期，请重新登录';
+    if ([400, 403, 409, 422].includes(err.status) && err.detail) return err.detail;
+  }
+  return fallback;
 }
 
 class ApiService {
@@ -495,7 +530,11 @@ class ApiService {
 
     if (!response.ok) {
       const detail = readableErrorDetail(await response.text());
-      throw new ApiRequestError(response.status, `Request failed (${response.status}): ${detail || response.statusText}`);
+      throw new ApiRequestError(
+        response.status,
+        `Request failed (${response.status}): ${detail || response.statusText}`,
+        displayableDetail(detail),
+      );
     }
 
     if (response.status === 204) {
@@ -952,6 +991,38 @@ class ApiService {
 
   async getCurrentUser(): Promise<UserResponse> {
     return this.request<UserResponse>('/api/v1/users/me');
+  }
+
+  // 以下用户管理接口只有管理员能调
+  async listUsers(options: { isActive?: boolean; skip?: number; limit?: number } = {}): Promise<UserResponse[]> {
+    const params = new URLSearchParams();
+    if (options.isActive !== undefined) params.set('is_active', String(options.isActive));
+    if (options.skip !== undefined) params.set('skip', String(options.skip));
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    const query = params.toString();
+    // 末尾的 / 不能省，否则 FastAPI 会先重定向一次
+    return this.request<UserResponse[]>(`/api/v1/users/${query ? `?${query}` : ''}`);
+  }
+
+  async createUser(data: AdminCreateUserRequest): Promise<UserResponse> {
+    return this.request<UserResponse>('/api/v1/users/', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async approveUser(id: number, role?: UserRole): Promise<UserResponse> {
+    return this.request<UserResponse>(`/api/v1/users/${id}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(role ? { role } : {}),
+    });
+  }
+
+  // 拒绝 = 删除这条待审批的注册，成功时后端返回 204
+  async rejectUser(id: number): Promise<void> {
+    return this.request<void>(`/api/v1/users/${id}/reject`, {
+      method: 'POST',
+    });
   }
 
   async updateUserProfile(data: UserProfileUpdate): Promise<UserResponse> {

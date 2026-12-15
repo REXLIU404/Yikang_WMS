@@ -83,7 +83,7 @@ export const useAuthStore = create<AuthState>()(
             })
             .catch((error: unknown) => {
               if (tokenChanged()) return;
-              // 400（账号被停用：Inactive user）、401（token 无效，多半是过期了）、403：这个账号不能再用了，
+              // 400（账号被停用："账号已被停用，请联系管理员"）、401（token 无效，多半是过期了）、403：这个账号不能再用了，
               // 同退出登录，连 AI 对话一起清掉。网络错误、404、408、429、部署时后端重启的 5xx 不算：
               // token、用户和 AI 对话都留着，等后端好了接着用
               if (error instanceof ApiRequestError && [400, 401, 403].includes(error.status)) {

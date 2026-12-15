@@ -8,7 +8,7 @@ const ROLE_CONFIG = {
     Icon: Shield,
   },
   manager: {
-    label: '经理',
+    label: '仓库经理',
     variant: 'default' as const,
     Icon: Briefcase,
   },

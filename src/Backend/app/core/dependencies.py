@@ -49,7 +49,7 @@ def _authenticate(db: Session, token: str) -> User:
 
 def _ensure_active(user: User) -> None:
     if not user_crud.is_active(user):
-        raise HTTPException(status_code=400, detail="Inactive user")
+        raise HTTPException(status_code=400, detail="账号已被停用，请联系管理员")
 
 
 def _ensure_manager_or_above(user: User) -> None:

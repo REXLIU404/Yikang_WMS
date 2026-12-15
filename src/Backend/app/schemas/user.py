@@ -9,12 +9,16 @@
 4. UserInDB - 数据库用户模型
 5. UserSettings - 用户设置模型
 6. 登录和令牌相关模型
+7. UserRegister / AdminUserCreate / UserApprove - 公开注册、管理员建号、审批注册
 """
 
 import re
 from pydantic import BaseModel, EmailStr, Field, TypeAdapter, ValidationError, field_validator
-from typing import Optional, Dict, Any
+from typing import Literal, Optional, Dict, Any
 from datetime import datetime
+
+# 账号角色：admin > manager / tester > staff（权限依赖见 core/dependencies.py）
+UserRole = Literal["staff", "manager", "tester", "admin"]
 
 # 用户名只允许常见可见字符：零宽字符、方向控制符等看不见的字符
 # 能注册出和 "admin" 长得一模一样的账号，用来冒充管理员
@@ -35,6 +39,7 @@ def is_valid_username(value: str) -> bool:
 
 
 MAX_EMAIL_LENGTH = 100  # users.email 是 String(100)
+EMAIL_RULE = "邮箱格式不正确，例如 name@example.com"
 
 
 def normalize_email(value: str) -> str:
@@ -46,9 +51,10 @@ def normalize_email(value: str) -> str:
     try:
         normalized = _EMAIL.validate_python(value)
     except ValidationError as exc:
-        raise ValueError(exc.errors()[0]["msg"]) from exc
+        # EmailStr 的报错是英文句子（"value is not a valid email address: ..."），前端会原样显示：换成中文
+        raise ValueError(EMAIL_RULE) from exc
     if len(normalized) > MAX_EMAIL_LENGTH:
-        raise ValueError(f"规范化后超过 {MAX_EMAIL_LENGTH} 个字符")
+        raise ValueError(f"邮箱规范化后超过 {MAX_EMAIL_LENGTH} 个字符")
     return normalized
 
 
@@ -86,7 +92,9 @@ class UserRegister(BaseModel):
     长度上限与 users 表列宽一致（username/email/phone/full_name）。
     """
     username: str = Field(..., min_length=3, max_length=50)
-    email: EmailStr = Field(..., max_length=100)
+    # 声明成 str 而不是 EmailStr：EmailStr 的报错是英文句子（"value is not a valid email address: ..."），
+    # 前端会原样显示。校验和规范化仍然走 EmailStr 的规则（见 _email_format）
+    email: str = Field(..., max_length=100)
     password: str = Field(..., min_length=8, description="密码 8 位以上、不超过 72 个字节")
     phone: Optional[str] = Field(None, max_length=20)
     full_name: Optional[str] = Field(None, max_length=100)
@@ -99,6 +107,25 @@ class UserRegister(BaseModel):
         if not is_valid_username(value):
             raise ValueError(USERNAME_RULE)
         return value
+
+    @field_validator("email")
+    @classmethod
+    def _email_format(cls, value: str) -> str:
+        # normalize_email 的两种报错（格式、规范化后超长）都是中文，直接交给 pydantic 变成 422
+        return normalize_email(value)
+
+# 管理员建号模型（用于 POST /users/）
+class AdminUserCreate(UserRegister):
+    """校验规则和公开注册完全一样，另外可以指定角色。
+
+    请求体里的 is_active、is_superuser 等多余字段会被忽略：管理员建的号总是直接启用。
+    """
+    role: UserRole = "staff"
+
+# 审批注册模型（用于 POST /users/{id}/approve，请求体可以省略）
+class UserApprove(BaseModel):
+    """审批时可以顺便指定角色；不指定就保持原来的角色（公开注册的都是 staff）。"""
+    role: Optional[UserRole] = None
 
 # 更新用户模型
 class UserUpdate(BaseModel):
@@ -139,6 +166,20 @@ class UserInDB(UserBase):
     language: Optional[str] = "zh-CN"
     created_at: datetime
     updated_at: Optional[datetime] = None
+
+    @field_validator("is_active", "is_superuser", mode="before")
+    @classmethod
+    def _null_means_false(cls, value: Any) -> Any:
+        # 这两列的默认值在 Python 侧：直接用 SQL 插的行里是 NULL，严格的 bool 会让整个用户列表 500。
+        # 没启用、不是超级用户就是 False（登录检查 is_active 也是这么算的）
+        return False if value is None else value
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def _null_role_means_staff(cls, value: Any) -> Any:
+        # role 的列默认值也在 Python 侧：直接用 SQL 插的行里是 NULL，严格的 str 同样会让用户列表、
+        # 当前用户信息和审批的返回 500。按列默认值当作 staff（权限最低的角色）
+        return "staff" if value is None else value
 
     class Config:
         from_attributes = True

@@ -95,6 +95,9 @@ cp .env.production.example .env
 
 # 4. （可选）灌入本地种子数据 / Seed local demo data
 PYTHONPATH=src/Backend python scripts/seed_data.py
+# 空库建第一个管理员（注册的账号要管理员审批才能登录）/ First admin on an empty DB
+ADMIN_PASSWORD='...' PYTHONPATH=src/Backend python scripts/create_admin.py --username admin --email admin@example.com
+# 旧的本地 SQLite 库会一直复用被删掉的用户 id，直到删掉库文件重跑种子重建（后端启动时会记一条警告）/ An old local SQLite DB keeps reusing deleted user ids until you delete it and re-seed (the backend warns at startup)
 
 # 5. 同时启动前后端 / Run both servers
 bash start_dev.sh        # backend :8001 + frontend :8080

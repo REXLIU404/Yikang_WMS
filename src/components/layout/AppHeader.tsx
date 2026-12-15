@@ -28,7 +28,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from '@/components/ui/popover';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { apiService, type SearchResult, type NotificationResponse } from '@/services/api';
 import { format } from 'date-fns';
 import { zhCN } from 'date-fns/locale';
@@ -43,8 +43,10 @@ export const AppHeader: React.FC = () => {
   const [notifications, setNotifications] = useState<NotificationResponse[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notificationsLoading, setNotificationsLoading] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const searchTimeoutRef = useRef<NodeJS.Timeout>();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const handleLogout = () => {
     logout();
@@ -134,6 +136,16 @@ export const AppHeader: React.FC = () => {
     }
   };
 
+  // 注册审批通知：标成已读，关掉通知面板，打开设置页的用户管理
+  const handleGoToApproval = (notification: NotificationResponse) => {
+    setNotificationsOpen(false);
+    // 已经在设置页时换成 replace：不然每点一条通知就多压一条 /settings 历史，"后退"要连按好几次才能离开
+    navigate('/settings?tab=users', { replace: location.pathname === '/settings' });
+    if (!notification.is_read) {
+      handleMarkAsRead(notification.id);
+    }
+  };
+
   // 获取通知类型徽章颜色
   const getNotificationBadgeColor = (type: string) => {
     const colorMap: Record<string, string> = {
@@ -142,8 +154,24 @@ export const AppHeader: React.FC = () => {
       alert: 'bg-red-500',
       product: 'bg-green-500',
       system: 'bg-gray-500',
+      approval: 'bg-orange-500',
     };
     return colorMap[type] || 'bg-gray-500';
+  };
+
+  // 通知类型给人看的叫法；认不出的类型原样显示
+  const getNotificationTypeLabel = (type: string) => {
+    const labelMap: Record<string, string> = {
+      approval: '审批',
+      order: '订单',
+      inventory: '库存',
+      inventory_alert: '库存预警',
+      alert: '告警',
+      product: '产品',
+      system: '系统',
+      message: '消息',
+    };
+    return labelMap[type] ?? type;
   };
 
   return (
@@ -222,7 +250,7 @@ export const AppHeader: React.FC = () => {
           </Button>
 
           {/* Notifications */}
-          <Popover>
+          <Popover open={notificationsOpen} onOpenChange={setNotificationsOpen}>
             <PopoverTrigger asChild>
               <Button variant="ghost" size="sm" className="h-9 w-9 p-0 relative">
                 <Bell className="h-4 w-4" />
@@ -282,7 +310,7 @@ export const AppHeader: React.FC = () => {
                           }`}
                       >
                         <Badge className={`${getNotificationBadgeColor(notification.notification_type)} text-white mt-1`}>
-                          {notification.notification_type}
+                          {getNotificationTypeLabel(notification.notification_type)}
                         </Badge>
                         <div className="flex-1 space-y-1 min-w-0">
                           <p className="text-sm font-medium">{notification.title}</p>
@@ -290,6 +318,16 @@ export const AppHeader: React.FC = () => {
                           <p className="text-xs text-muted-foreground">
                             {format(new Date(notification.created_at), 'PPp', { locale: zhCN })}
                           </p>
+                          {notification.notification_type === 'approval' && notification.reference_type === 'user' && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-6 px-2 text-xs"
+                              onClick={() => handleGoToApproval(notification)}
+                            >
+                              去审批
+                            </Button>
+                          )}
                         </div>
                         <div className="flex flex-col gap-1">
                           {!notification.is_read && (

@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { apiService } from '@/services/api';
+import { apiService, userFacingError } from '@/services/api';
 import { MAX_PASSWORD_BYTES, USERNAME_PATTERN, USERNAME_RULE, passwordProblem } from '@/lib/userRules';
 
 const Register = () => {
@@ -15,7 +15,6 @@ const Register = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
-  const navigate = useNavigate();
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
@@ -46,13 +45,11 @@ const Register = () => {
         phone: phone || undefined,
       });
 
-      // 注册成功
+      // 提交成功只是进了待审批队列，不自动跳转：要让人看清楚还不能登录
       setSuccess(true);
-      setTimeout(() => {
-        navigate('/login');
-      }, 2000);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '注册失败，请检查输入信息');
+      // 后端的业务原因（如"用户名已被使用"，400/409/422）直接给人看；网络错误、5xx 等英文信息用兜底提示
+      setError(userFacingError(err, '注册失败，请检查输入信息'));
     } finally {
       setLoading(false);
     }
@@ -64,14 +61,17 @@ const Register = () => {
         <h1 className="text-2xl font-bold text-center">注册新用户</h1>
 
         {error && (
-          <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 px-4 py-3 rounded">
+          <div role="alert" className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 px-4 py-3 rounded">
             {error}
           </div>
         )}
 
         {success && (
-          <div className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 text-green-600 dark:text-green-400 px-4 py-3 rounded">
-            注册成功！正在跳转到登录页面...
+          <div role="status" className="space-y-3 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 text-green-600 dark:text-green-400 px-4 py-3 rounded">
+            <p>注册申请已提交，管理员审批通过后才能登录。</p>
+            <Button asChild variant="outline" size="sm">
+              <Link to="/login">返回登录</Link>
+            </Button>
           </div>
         )}
 
@@ -134,15 +134,17 @@ const Register = () => {
         </div>
 
         <Button type="submit" className="w-full" disabled={loading || success}>
-          {loading ? '注册中...' : '注册'}
+          {loading ? '注册中...' : success ? '已提交' : '注册'}
         </Button>
 
-        <p className="text-sm text-center text-muted-foreground">
-          已有账号？{' '}
-          <Link to="/login" className="text-primary hover:underline">
-            返回登录
-          </Link>
-        </p>
+        {!success && (
+          <p className="text-sm text-center text-muted-foreground">
+            已有账号？{' '}
+            <Link to="/login" className="text-primary hover:underline">
+              返回登录
+            </Link>
+          </p>
+        )}
       </form>
     </div>
   );

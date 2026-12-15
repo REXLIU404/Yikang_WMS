@@ -56,13 +56,14 @@ class CRUDUser(CRUDBase[User, UserCreate, UserUpdate]):
         """
         return db.query(User).filter(User.phone == phone).first()
 
-    def create(self, db: Session, *, obj_in: UserCreate) -> User:
+    def create(self, db: Session, *, obj_in: UserCreate, is_active: bool = True) -> User:
         """
         创建新用户
 
         Args:
             db: 数据库会话
             obj_in: 用户创建模式实例
+            is_active: 是否直接启用；公开注册传 False，等管理员审批
 
         Returns:
             User: 创建的用户对象
@@ -74,7 +75,7 @@ class CRUDUser(CRUDBase[User, UserCreate, UserUpdate]):
             full_name=obj_in.full_name,
             hashed_password=get_password_hash(obj_in.password),
             role=obj_in.role or "staff",
-            is_active=True,
+            is_active=is_active,
         )
         db.add(db_obj)
         db.commit()

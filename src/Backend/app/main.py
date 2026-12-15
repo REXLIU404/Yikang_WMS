@@ -25,7 +25,7 @@ from starlette.responses import Response
 from starlette.types import Scope
 from .api.v1 import api_router
 from app.core.config import settings
-from app.core.database import Base, engine
+from app.core.database import Base, engine, warn_if_sqlite_users_table_lacks_autoincrement
 # 导入模型以确保元数据注册
 from app.models import user as user_models  # noqa: F401
 from app.models import product as product_models  # noqa: F401
@@ -147,6 +147,8 @@ def on_startup() -> None:
     同时启动后台任务调度器。
     """
     Base.metadata.create_all(bind=engine)
+    # 老的 SQLite 开发库不会因为 create_all 带上 AUTOINCREMENT：缺了就在日志里提醒重建
+    warn_if_sqlite_users_table_lacks_autoincrement(engine)
 
     # 启动后台任务调度器
     from app.core.scheduler import start_scheduler

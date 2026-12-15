@@ -67,13 +67,34 @@ Layered, conventional FastAPI layout:
 
 ### Auth & roles
 
-- JWT (HS256) via `core/security.py`; `sub` claim = username.
+- JWT (HS256) via `core/security.py`; `sub` = user id (string), `ver` = 2;
+  resolve with `user_id_from_access_token`, never by username.
 - Roles: `admin` > `manager` / `tester` > `staff`. Enforce with the deps in
   `core/dependencies.py`: `require_admin`, `require_manager_or_above`,
   `require_staff_or_above`. **Always add an auth dependency to read endpoints
   too** — several `GET` list routes currently have none.
 - Self-service profile edits must use `UserProfileUpdate` (role-safe), never
   `UserUpdate` (which exposes `role`/`is_superuser`).
+- New accounts need admin approval: public `POST /auth/register` creates a
+  pending (inactive) `staff` account and notifies active admins (an
+  `approval`/`user` notification, at most one unread per admin). Admins list
+  pending accounts with `GET /users/?is_active=false`, approve with
+  `POST /users/{id}/approve` (optional `role`), reject with
+  `POST /users/{id}/reject` (deletes the account, freeing its username/email),
+  and create active accounts directly with `POST /users/`. Shared logic lives in
+  `services/account_service.py`. Pending and disabled share `is_active=False` —
+  there is no status column (production only gets `create_all`, which never
+  adds columns). `reject` only deletes a real pending registration: it refuses
+  (409) non-`staff`, avatar-bearing or referenced accounts (rows in any table
+  with a FK to `users.id`, checked before the delete because SQLite never
+  enforces FKs). `User` sets `sqlite_autoincrement` so a rejected account's id
+  is never handed to the next registrant (a still-valid JWT would follow it);
+  rebuild an existing SQLite dev DB to get it (startup logs a warning while the
+  `users` table lacks `AUTOINCREMENT`). `UserRegister.email` is a `str`
+  validated via `normalize_email` so the error message is Chinese, not
+  `EmailStr`'s English sentence. On a fresh database create the
+  first admin with `scripts/create_admin.py` (password from `ADMIN_PASSWORD`
+  or a prompt, never argv).
 
 ### Data model conventions
 

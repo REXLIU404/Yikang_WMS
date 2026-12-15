@@ -5,8 +5,9 @@ import {
   Mail, MessageSquare, Zap, Key, Download,
   Upload, Globe, Wifi, WifiOff, Check, ChevronRight,
   Building2, MapPin, BarChart3, Lock, Sparkles, Loader2,
-  AlertCircle, X, Trash2
+  AlertCircle, X, Trash2, Users
 } from 'lucide-react';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import {
   Card,
   CardContent,
@@ -40,6 +41,12 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import {useUIStore, useAuthStore} from "@/stores";
 import { apiService, UserResponse, WarehouseConfig as WarehouseConfigType } from '@/services/api';
 import { USERNAME_RULE, isValidUsername, passwordProblem } from '@/lib/userRules';
+import { usePermissions } from '@/hooks/usePermissions';
+import { UserManagement } from '@/components/settings/UserManagement';
+
+// 人人都有的标签；"用户管理"（users）只给管理员
+const COMMON_TABS = ['profile', 'warehouse', 'ai', 'notifications', 'appearance', 'security'];
+
 const Settings = () => {
   const {
     theme: globalTheme,
@@ -51,6 +58,11 @@ const Settings = () => {
   } = useUIStore();
 
   const { user: authUser } = useAuthStore();
+  const { canManageUsers: storeSaysAdmin } = usePermissions();
+  // 当前标签记在 ?tab= 里：通知里的"去审批"能直接打开用户管理，刷新页面也不丢
+  const [searchParams, setSearchParams] = useSearchParams();
+  // 每次导航 key 都会变：已经在用户管理页时再点"去审批"，靠它让列表重新加载
+  const location = useLocation();
 
   // 加载状态
   const [loading, setLoading] = useState<boolean>(true);
@@ -387,6 +399,26 @@ const Settings = () => {
     return roleMap[role] || role;
   };
 
+  // 本地存的登录信息可能是降权之前的，再用 /users/me 的角色核对一遍，免得普通用户去调管理员接口
+  const canManageUsers = storeSaysAdmin && userData?.role === 'admin';
+  const requestedTab = searchParams.get('tab') ?? '';
+  const activeTab =
+    COMMON_TABS.includes(requestedTab) || (requestedTab === 'users' && canManageUsers)
+      ? requestedTab
+      : 'profile';
+
+  const handleTabChange = (tab: string) => {
+    // replace：切标签不该在浏览器历史里留一串记录
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set('tab', tab);
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
   if (loading) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-slate-50 to-slate-100 dark:from-slate-950 dark:to-slate-900 p-6 flex items-center justify-center">
@@ -430,8 +462,8 @@ const Settings = () => {
           </div>
         </div>
 
-        <Tabs defaultValue="profile" className="space-y-6">
-          <TabsList className="grid grid-cols-6 w-full max-w-3xl">
+        <Tabs value={activeTab} onValueChange={handleTabChange} className="space-y-6">
+          <TabsList className={canManageUsers ? 'grid grid-cols-7 w-full max-w-3xl' : 'grid grid-cols-6 w-full max-w-3xl'}>
             <TabsTrigger value="profile" className="gap-2">
               <User className="w-4 h-4" />
               <span className="hidden lg:inline">个人资料</span>
@@ -456,6 +488,12 @@ const Settings = () => {
               <Shield className="w-4 h-4" />
               <span className="hidden lg:inline">安全</span>
             </TabsTrigger>
+            {canManageUsers && (
+              <TabsTrigger value="users" className="gap-2" aria-label="用户管理">
+                <Users className="w-4 h-4" />
+                <span className="hidden lg:inline">用户管理</span>
+              </TabsTrigger>
+            )}
           </TabsList>
 
           {/* 个人资料 */}
@@ -960,6 +998,14 @@ const Settings = () => {
               </CardContent>
             </Card>
           </TabsContent>
+
+          {/* 用户管理：不是管理员就不渲染，组件不挂载也就不会去请求管理员接口。
+              key 用 location.key：每次导航都重新挂载（并重新加载），不然已在本页时点"去审批"列表不会刷新 */}
+          {canManageUsers && (
+            <TabsContent value="users" className="space-y-6">
+              <UserManagement key={location.key} onNotify={showToast} />
+            </TabsContent>
+          )}
         </Tabs>
       </div>
 
