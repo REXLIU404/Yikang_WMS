@@ -4,13 +4,13 @@ Dashboard 服务
 该模块提供仪表板数据聚合的业务逻辑。
 """
 
-from typing import List, Dict, Any
+from typing import Any, Dict, Iterable, List, Sequence
 from sqlalchemy.orm import Session
 from sqlalchemy import func, case, desc
 from datetime import datetime, timedelta
 
 from app.models.product import Product
-from app.models.inventory import Inventory, Warehouse
+from app.models.inventory import Inventory, InventoryTransaction, Warehouse
 from app.models.sales import SalesOrder
 from app.models.activity_log import ActivityLog
 from app.schemas.dashboard import (
@@ -23,6 +23,25 @@ from app.schemas.dashboard import (
     OrderStatusDistribution,
     DashboardResponse,
 )
+
+
+def _sum_by_period(rows: Iterable[Sequence[Any]], period_format: str) -> Dict[str, float]:
+    """把 (时间, 数值) 两列的行按 ``时间.strftime(period_format)`` 分桶累加；行可以是元组，也可以是 ORM 查询返回的 Row。
+
+    为什么在 Python 里分桶、不让数据库 GROUP BY：MySQL 的 DATE_FORMAT 和 SQLite 的 strftime 不通用，
+    只写其中一种另一边就报错——过去正是 func.date_format 让两个趋势接口在 SQLite 上 500。
+    这是小型 WMS，日/月视图的窗口最多一年（年视图最多五年），命中的行很少，取回两列在 Python 里汇总
+    最简单也最稳；两种库都把时间列还原成 datetime，strftime 的结果一致。
+
+    时间为 None 的行跳过；数值为 None 按 0 计。
+    """
+    totals: Dict[str, float] = {}
+    for moment, value in rows:
+        if moment is None:
+            continue
+        key = moment.strftime(period_format)
+        totals[key] = totals.get(key, 0.0) + float(value or 0)
+    return totals
 
 
 class DashboardService:
@@ -332,8 +351,6 @@ class DashboardService:
         Returns:
             Dict: 包含 labels, inventory_levels, sales_data 的字典
         """
-        from datetime import datetime, timedelta
-
         end_date = datetime.now()
         start_date = end_date - timedelta(days=days)
 
@@ -341,19 +358,15 @@ class DashboardService:
         if period == "daily":
             # 按天统计最近7天
             labels = [(end_date - timedelta(days=i)).strftime("%m-%d") for i in range(6, -1, -1)]
-            date_format = "%Y-%m-%d"
         elif period == "yearly":
             # 按年统计最近5年
             labels = [(end_date - timedelta(days=365*i)).strftime("%Y") for i in range(4, -1, -1)]
-            date_format = "%Y"
         elif period == "monthly":
             # 按月统计最近6个月
             labels = [(end_date - timedelta(days=30*i)).strftime("%Y-%m") for i in range(5, -1, -1)]
-            date_format = "%Y-%m"
         else:  # default to daily
             # 按天统计最近7天
             labels = [(end_date - timedelta(days=i)).strftime("%m-%d") for i in range(6, -1, -1)]
-            date_format = "%Y-%m-%d"
 
         # 获取销售数据
         if period == "yearly":
@@ -363,14 +376,11 @@ class DashboardService:
         else:
             period_format = '%Y-%m-%d'
 
-        sales_query = (
-            db.query(
-                func.date_format(SalesOrder.order_date, period_format).label("period"),
-                func.sum(SalesOrder.total_value).label("total_sales")
-            )
+        # 过滤留在 SQL 里（status != 'cancelled' 对 NULL 的语义和 Python 不同），按期分桶在 Python 里做
+        sales_rows = (
+            db.query(SalesOrder.order_date, SalesOrder.total_value)
             .filter(SalesOrder.order_date >= start_date)  # type: ignore[arg-type]
             .filter(SalesOrder.status != "cancelled")  # type: ignore[arg-type]
-            .group_by("period")
             .all()
         )
 
@@ -379,7 +389,7 @@ class DashboardService:
 
         # 构建返回数据
         sales_data = [0.0] * len(labels)
-        sales_dict = {row.period: float(row.total_sales or 0) for row in sales_query}
+        sales_dict = _sum_by_period(sales_rows, period_format)
 
         # 填充销售数据
         for i, label in enumerate(labels):
@@ -415,9 +425,6 @@ class DashboardService:
         Returns:
             Dict: 包含 labels, inbound_data, outbound_data 的字典
         """
-        from app.models.inventory import InventoryTransaction
-        from datetime import datetime, timedelta
-
         end_date = datetime.now()
         start_date = end_date - timedelta(days=days)
 
@@ -436,32 +443,24 @@ class DashboardService:
             labels = [(end_date - timedelta(days=i)).strftime("%m-%d") for i in range(6, -1, -1)]
             period_format = '%Y-%m-%d'
 
-        # 获取入库统计
-        inbound_query = (
-            db.query(
-                func.date_format(InventoryTransaction.created_at, period_format).label("period"),
-                func.sum(InventoryTransaction.quantity).label("total_movement")
-            )
+        # 获取入库统计：过滤留在 SQL 里，按期分桶在 Python 里做（SQLite 与 MySQL 通用）
+        inbound_rows = (
+            db.query(InventoryTransaction.created_at, InventoryTransaction.quantity)
             .filter(InventoryTransaction.created_at >= start_date)  # type: ignore[arg-type]
             .filter(InventoryTransaction.transaction_type == 'IN')  # type: ignore[arg-type]
-            .group_by("period")
             .all()
         )
 
-        # 获取出库统计
-        outbound_query = (
-            db.query(
-                func.date_format(InventoryTransaction.created_at, period_format).label("period"),
-                func.sum(func.abs(InventoryTransaction.quantity)).label("total_movement")
-            )
+        # 获取出库统计：出库按绝对值累加（历史数据里正负都有），ABS 两种库都有
+        outbound_rows = (
+            db.query(InventoryTransaction.created_at, func.abs(InventoryTransaction.quantity))
             .filter(InventoryTransaction.created_at >= start_date)  # type: ignore[arg-type]
             .filter(InventoryTransaction.transaction_type == 'OUT')  # type: ignore[arg-type]
-            .group_by("period")
             .all()
         )
 
-        inbound_dict = {row.period: int(row.total_movement or 0) for row in inbound_query}
-        outbound_dict = {row.period: int(row.total_movement or 0) for row in outbound_query}
+        inbound_dict = {key: int(total) for key, total in _sum_by_period(inbound_rows, period_format).items()}
+        outbound_dict = {key: int(total) for key, total in _sum_by_period(outbound_rows, period_format).items()}
         
         inbound_data = [0] * len(labels)
         outbound_data = [0] * len(labels)

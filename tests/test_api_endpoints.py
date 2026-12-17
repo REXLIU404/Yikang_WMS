@@ -4591,6 +4591,258 @@ class APITestCase(unittest.TestCase):
         self.assertEqual(body["row_count"], 1)
         self.assertEqual(body["rows"][0]["sku"], "APPL-IP14P-256")
 
+    # --- 仪表盘趋势：SQLite 与 MySQL 通用的按期分桶 ---
+
+    def _trend(self, url: str) -> dict:
+        """调仪表盘趋势接口，断言 200 后返回 JSON（接口把异常兜成 500，所以 500 就是实现在方言上挂了）。"""
+        response = self._request("get", url, headers=self.auth_headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    @staticmethod
+    def _diff(after: list, before: list) -> list:
+        """两次返回同一位置的差值：测试库里本来就有订单和流水，只断言自己插的那部分。"""
+        return [a - b for a, b in zip(after, before)]
+
+    def _add_sales_orders(self, session, rows) -> None:
+        """按 (order_code, order_date, total_value, status) 插入销售订单并提交。"""
+        product = session.query(Product).first()
+        distributor = session.query(Distributor).first()
+        for code, order_date, value, status in rows:
+            session.add(
+                SalesOrder(
+                    order_code=code,
+                    distributor_id=distributor.id,
+                    product_id=product.id,
+                    product_name=product.name,
+                    quantity=1,
+                    unit_price=value,
+                    total_value=value,
+                    order_date=order_date,
+                    status=status,
+                )
+            )
+        session.commit()
+
+    @contextmanager
+    def _frozen_dashboard_clock(self, moment: datetime):
+        """把仪表盘服务里的 datetime.now() 钉在 moment。测试自己取一次"现在"、服务端每次请求再取一次，
+        两边隔着午夜或月初时订单会落到不同的桶里，测试就会偶发失败；钉住之后两边用同一个时钟。"""
+
+        class _Frozen(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return moment if tz is None else moment.astimezone(tz)
+
+        with patch("app.services.dashboard_service.datetime", _Frozen):
+            yield
+
+    def test_inventory_sales_trend_sums_orders_per_calendar_day(self):
+        """日趋势按日历天汇总未取消的订单：今天 100、前天 70 各落到自己那一天；已取消的 5000 和
+        40 天前（窗口外）的 999 都不算。MySQL 专有的 DATE_FORMAT 在 SQLite 上会让整个接口 500。"""
+        from datetime import timedelta
+
+        url = "/api/v1/dashboard/inventory-sales-trend?period=daily&days=7"
+        now = datetime.now()
+        rows = [
+            ("SO-TRD-DAY-TODAY", now, 100.0, "completed"),
+            ("SO-TRD-DAY-CANCEL", now, 5000.0, "cancelled"),
+            ("SO-TRD-DAY-2AGO", now - timedelta(days=2), 70.0, "completed"),
+            ("SO-TRD-DAY-OLD", now - timedelta(days=40), 999.0, "completed"),
+        ]
+        codes = [row[0] for row in rows]
+        session = SessionLocal()
+        try:
+            with self._frozen_dashboard_clock(now):
+                before = self._trend(url)
+                self._add_sales_orders(session, rows)
+                after = self._trend(url)
+        finally:
+            session.rollback()
+            session.query(SalesOrder).filter(SalesOrder.order_code.in_(codes)).delete(
+                synchronize_session=False
+            )
+            session.commit()
+            session.close()
+
+        self.assertEqual(len(after["labels"]), 7)
+        self.assertEqual(after["labels"][-1], now.strftime("%m-%d"))
+        diff = self._diff(after["sales_data"], before["sales_data"])
+        expected = [0.0, 0.0, 0.0, 0.0, 70.0, 0.0, 100.0]
+        for position, (got, want) in enumerate(zip(diff, expected)):
+            with self.subTest(position=position, label=after["labels"][position]):
+                self.assertAlmostEqual(got, want)
+        self.assertEqual(len(after["inventory_levels"]), 7)
+        self.assertTrue(all(isinstance(level, int) for level in after["inventory_levels"]))
+
+    def test_inventory_sales_trend_monthly_uses_calendar_months(self):
+        """月趋势按日历月分桶：本月 1 日 00:00:00 的订单归本月，上月最后一秒的订单归上月。
+        labels 按 30 天一步往回算（既有行为，不改），月底那几天可能出现重复的月份标签、月初可能跳过上月，
+        所以按标签而不是按固定位置核对，上月只在它出现在 labels 里时才断言。"""
+        from datetime import timedelta
+
+        url = "/api/v1/dashboard/inventory-sales-trend?period=monthly&days=180"
+        now = datetime.now()
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        this_month = month_start.strftime("%Y-%m")
+        prev_month = (month_start - timedelta(days=1)).strftime("%Y-%m")
+        rows = [
+            ("SO-TRD-MON-THIS", month_start, 11.0, "completed"),
+            ("SO-TRD-MON-PREV", month_start - timedelta(seconds=1), 23.0, "completed"),
+        ]
+        codes = [row[0] for row in rows]
+        session = SessionLocal()
+        try:
+            with self._frozen_dashboard_clock(now):
+                before = self._trend(url)
+                self._add_sales_orders(session, rows)
+                after = self._trend(url)
+        finally:
+            session.rollback()
+            session.query(SalesOrder).filter(SalesOrder.order_code.in_(codes)).delete(
+                synchronize_session=False
+            )
+            session.commit()
+            session.close()
+
+        labels = after["labels"]
+        self.assertEqual(len(labels), 6)
+        self.assertEqual(labels[-1], this_month)
+        diff = self._diff(after["sales_data"], before["sales_data"])
+        self.assertAlmostEqual(diff[-1], 11.0)
+        if prev_month in labels:
+            self.assertAlmostEqual(diff[labels.index(prev_month)], 23.0)
+        expected_by_label = {this_month: 11.0, prev_month: 23.0}
+        for position, label in enumerate(labels):
+            with self.subTest(position=position, label=label):
+                self.assertAlmostEqual(diff[position], expected_by_label.get(label, 0.0))
+
+    def test_trend_buckets_are_stable_across_the_year_boundary(self):
+        """把服务端时钟钉在 2026-01-01 00:00:30：去年最后一秒的订单归 12-31 / 2025-12，新年第一秒的归 01-01 / 2026-01。
+        日期全部写死，不管哪天跑结果都一样，专门盯跨年这个最容易分错桶的边界。"""
+        frozen_now = datetime(2026, 1, 1, 0, 0, 30)
+        rows = [
+            ("SO-TRD-YEAR-OLD", datetime(2025, 12, 31, 23, 59, 59), 23.0, "completed"),
+            ("SO-TRD-YEAR-NEW", datetime(2026, 1, 1, 0, 0, 0), 11.0, "completed"),
+        ]
+        codes = [row[0] for row in rows]
+        daily_url = "/api/v1/dashboard/inventory-sales-trend?period=daily&days=7"
+        monthly_url = "/api/v1/dashboard/inventory-sales-trend?period=monthly&days=180"
+        session = SessionLocal()
+        try:
+            with self._frozen_dashboard_clock(frozen_now):
+                daily_before, monthly_before = self._trend(daily_url), self._trend(monthly_url)
+                self._add_sales_orders(session, rows)
+                daily_after, monthly_after = self._trend(daily_url), self._trend(monthly_url)
+        finally:
+            session.rollback()
+            session.query(SalesOrder).filter(SalesOrder.order_code.in_(codes)).delete(
+                synchronize_session=False
+            )
+            session.commit()
+            session.close()
+
+        self.assertEqual(daily_after["labels"][-2:], ["12-31", "01-01"])
+        self.assertEqual(self._diff(daily_after["sales_data"], daily_before["sales_data"])[-2:], [23.0, 11.0])
+        self.assertEqual(monthly_after["labels"][-2:], ["2025-12", "2026-01"])
+        self.assertEqual(self._diff(monthly_after["sales_data"], monthly_before["sales_data"])[-2:], [23.0, 11.0])
+
+    def test_product_movement_splits_inbound_and_outbound_per_day(self):
+        """产品动向按天分别汇总入库和出库：IN 按原值、OUT 按绝对值（历史数据里正负都有），ADJUST 不算；
+        movement_data 是两者之和。"""
+        from datetime import timedelta
+        from app.models.inventory import InventoryTransaction
+
+        url = "/api/v1/dashboard/product-movement?period=daily&days=7"
+        now = datetime.now()
+        rows = [
+            ("IN", 5, now),
+            ("OUT", -3, now),
+            ("ADJUST", 100, now),
+            ("IN", 7, now - timedelta(days=2)),
+            ("OUT", 4, now - timedelta(days=2)),
+        ]
+        ids: list = []
+        session = SessionLocal()
+        try:
+            with self._frozen_dashboard_clock(now):
+                before = self._trend(url)
+                product = session.query(Product).first()
+                warehouse = session.query(Warehouse).first()
+                transactions = [
+                    InventoryTransaction(
+                        product_id=product.id,
+                        warehouse_id=warehouse.id,
+                        transaction_type=transaction_type,
+                        quantity=quantity,
+                        created_at=created_at,
+                        reference="TEST-TREND-MOVEMENT",
+                    )
+                    for transaction_type, quantity, created_at in rows
+                ]
+                session.add_all(transactions)
+                session.flush()
+                ids = [transaction.id for transaction in transactions]
+                session.commit()
+                after = self._trend(url)
+        finally:
+            session.rollback()
+            if ids:
+                session.query(InventoryTransaction).filter(InventoryTransaction.id.in_(ids)).delete(
+                    synchronize_session=False
+                )
+                session.commit()
+            session.close()
+
+        self.assertEqual(len(after["labels"]), 7)
+        inbound = self._diff(after["inbound_data"], before["inbound_data"])
+        outbound = self._diff(after["outbound_data"], before["outbound_data"])
+        self.assertEqual(inbound, [0, 0, 0, 0, 7, 0, 5])
+        self.assertEqual(outbound, [0, 0, 0, 0, 4, 0, 3])
+        self.assertEqual(
+            after["movement_data"],
+            [i + o for i, o in zip(after["inbound_data"], after["outbound_data"])],
+        )
+
+    def test_trend_services_work_on_an_empty_sqlite_database(self):
+        """两个趋势函数在空的 SQLite 库上也能跑：日/周 7 个点、月 6 个点，数值全 0，键名不变。
+        这里直接调服务层、不经过接口的 try/except 兜底，方言专有函数会原样抛 OperationalError。"""
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+        from sqlalchemy.pool import StaticPool
+        from app.services.dashboard_service import DashboardService
+
+        memory_engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+        self.addCleanup(memory_engine.dispose)
+        Base.metadata.create_all(bind=memory_engine)
+
+        for period, points in (("daily", 7), ("weekly", 7), ("monthly", 6)):
+            with self.subTest(period=period), Session(memory_engine) as db:
+                trend = DashboardService.get_inventory_sales_trend(db, period, 30)
+                self.assertEqual(set(trend), {"labels", "inventory_levels", "sales_data"})
+                self.assertEqual(len(trend["labels"]), points)
+                self.assertEqual(trend["inventory_levels"], [0] * points)
+                self.assertEqual(trend["sales_data"], [0.0] * points)
+
+                movement = DashboardService.get_product_movement(db, period, 30)
+                self.assertEqual(set(movement), {"labels", "inbound_data", "outbound_data", "movement_data"})
+                self.assertEqual(len(movement["labels"]), points)
+                for key in ("inbound_data", "outbound_data", "movement_data"):
+                    self.assertEqual(movement[key], [0] * points, key)
+
+    def test_dashboard_service_has_no_dialect_specific_date_sql(self):
+        """防回归护栏：仪表盘服务里不能再有 func.date_format(...)（MySQL 专有）或 func.strftime(...)（SQLite 专有）
+        这样的 SQL 调用，否则另一种库上两个趋势接口又会 500。注释里提到这些函数名没关系，只拦真正的调用；
+        按期分桶应在 Python 里做，SQLite 和 MySQL 都不用管。"""
+        import inspect
+        import re
+        import app.services.dashboard_service as dashboard_service
+
+        source = inspect.getsource(dashboard_service)
+        for sql_function in ("date_format", "strftime"):
+            with self.subTest(sql_function=sql_function):
+                self.assertIsNone(re.search(r"func\." + sql_function + r"\s*\(", source, re.IGNORECASE))
+
     def _request(self, method: str, url: str, **kwargs):
         async def _do_request():
             async with AsyncClient(transport=self.transport, base_url=self.base_url) as client:
